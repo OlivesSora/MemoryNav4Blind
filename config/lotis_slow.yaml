@@ -1,0 +1,3 @@
+segmentation:
+  online:
+    max_mask_age_s: 2.0

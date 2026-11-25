@@ -16,7 +16,7 @@ vio:
 quality:
   minimum_gps_samples: 5
   minimum_route_length_m: 3.0
-  maximum_gps_gap_s: 5.0
+  maximum_gps_gap_s: 10.0
   maximum_rejection_ratio: 0.5
 
 matching: {}
@@ -51,7 +51,7 @@ segmentation:
   mask_dir: null
   origin_x_ratio: 0.5
   origin_y_ratio: 1.0
-  radius_ratio: 0.25
+  radius_ratio: 0.15
   inner_radius_ratio: 0.05
   half_width_deg: 15.0
   max_obstacle_ratio: 0.005
@@ -85,7 +85,7 @@ segmentation:
     # Reject masks more than 800 ms after the frame reached the host.
     max_mask_age_s: 0.8
     walkable_names: pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood
-    vis_dir: memory_nav/analysis/test_0917/seg_online
+    vis_dir: memory_nav/analysis/test_1125/seg_online
     vis_interval_s: 0.25
     # Optional online-only judgment radius override; null keeps radius_ratio.
     radius_ratio: null

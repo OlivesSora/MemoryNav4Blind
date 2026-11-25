@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import logging
 import signal
+import threading
 import time
 from pathlib import Path
+
+import cv2
 
 from memory_nav.config import load_config
 from memory_nav.models import GPSSample, IMUSample
@@ -16,6 +19,74 @@ from memory_nav.recording.anchor_collector import LiveAnchorCapture
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+class ImageSequenceRecorder:
+    """Save every processed camera frame and its receipt metadata."""
+
+    def __init__(self, writer):
+        self.writer = writer
+        self.directory = writer.route_dir / "images"
+        self.directory.mkdir()
+        self.count = 0
+        self.error = None
+        self.lock = threading.Lock()
+        self.last_frame_s = time.monotonic()
+        self.stalled = False
+        self.diagnostics = {}
+
+    def capture(self, frame, metadata):
+        filename = f"frame_{self.count + 1:06d}.jpg"
+        failed = False
+        while True:
+            try:
+                if not cv2.imwrite(str(self.directory / filename), frame):
+                    raise OSError(f"无法保存图像 {filename}")
+                break
+            except (OSError, cv2.error) as exc:
+                if not failed:
+                    LOGGER.warning("路线图像保存失败，等待恢复并重试：%s", exc)
+                    failed = True
+                time.sleep(1)
+        if failed:
+            LOGGER.info("路线图像保存已恢复")
+        with self.lock:
+            try:
+                self.writer.append("events", {
+                    "type": "route_image",
+                    "image_path": f"images/{filename}",
+                    "monotonic_ns": time.monotonic_ns(),
+                    **metadata,
+                })
+                self.count += 1
+                self.last_frame_s = time.monotonic()
+            except Exception as exc:
+                self.error = exc
+
+    def check(self, camera, check_stall=True):
+        with self.lock:
+            if self.error is not None:
+                raise RuntimeError("路线图像保存失败") from self.error
+            stalled = check_stall and time.monotonic() - self.last_frame_s > 10
+            if stalled and not self.stalled:
+                LOGGER.warning("相机超过 10 秒没有保存新图像，等待恢复；GPS 和 IMU 继续记录")
+            elif self.stalled and not stalled and check_stall:
+                LOGGER.info("相机图像记录已恢复")
+            self.stalled = stalled
+        diagnostics = camera.get_diagnostics()
+        changed = {
+            key: diagnostics.get(key, 0) - self.diagnostics.get(key, 0)
+            for key in ("queue_full", "decode_errors", "callback_errors", "processing_errors")
+            if diagnostics.get(key, 0) > self.diagnostics.get(key, 0)
+        }
+        if changed:
+            LOGGER.warning("相机处理出现异常或丢帧，继续等待图像：%s", changed)
+            self.writer.append("events", {
+                "type": "camera_diagnostics",
+                "monotonic_ns": time.monotonic_ns(),
+                "counts": changed,
+            })
+        self.diagnostics = diagnostics
 
 
 class SensorRecorder:
@@ -82,7 +153,10 @@ class SensorRecorder:
             sample = GPSSample.from_dict(rich_sample)
             self.writer.append("gps", sample)
             if self.anchor_capture:
-                self.anchor_capture.consider(sample, self.imu.get_heading(require_ready=False))
+                try:
+                    self.anchor_capture.consider(sample, self.imu.get_heading(require_ready=False))
+                except (OSError, cv2.error) as exc:
+                    LOGGER.warning("锚点图片保存失败，将继续录制：%s", exc)
             return True
         coordinate, state = self.gps.get_gps()
         if coordinate is None or len(coordinate) != 2:
@@ -92,7 +166,10 @@ class SensorRecorder:
         sample = GPSSample(monotonic_ns, float(coordinate[0]), float(coordinate[1]), source, state or "poor")
         self.writer.append("gps", sample)
         if self.anchor_capture:
-            self.anchor_capture.consider(sample, self.imu.get_heading(require_ready=False))
+            try:
+                self.anchor_capture.consider(sample, self.imu.get_heading(require_ready=False))
+            except (OSError, cv2.error) as exc:
+                LOGGER.warning("锚点图片保存失败，将继续录制：%s", exc)
         return True
 
     def step(self, monotonic_ns: int | None = None) -> tuple[bool, bool]:
@@ -111,12 +188,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poll-hz", type=float, default=100.0)
     parser.add_argument("--gps-interval", type=float, default=1.0)
     parser.add_argument("--camera", action="store_true", help="capture anchor image candidates during recording")
+    parser.add_argument("--image-sequence", action="store_true", help="save every received camera frame for LoTIS")
     parser.add_argument("--vio-topic", help="subscribe to this ROS 2 nav_msgs/Odometry topic")
     parser.add_argument("--ros-image-topic", help="subscribe to an existing ROS 2 sensor_msgs/Image stream for anchor capture")
     parser.add_argument("--imu-port", default="/dev/imu")
     args = parser.parse_args(argv)
     if args.poll_hz <= 0:
         parser.error("--poll-hz must be positive")
+    if args.image_sequence and (not args.camera or args.ros_image_topic):
+        parser.error("--image-sequence requires --camera without --ros-image-topic")
     logging.basicConfig(level=logging.INFO)
     config = load_config(args.config)
     from utils.gps import GPS
@@ -152,13 +232,33 @@ def main(argv: list[str] | None = None) -> int:
         vio.start()
     if not imu.wait_for_heading(15.0):
         LOGGER.warning("IMU heading not ready after 15s; continuing (preflight may report imu not ready)")
+    if args.image_sequence:
+        LOGGER.info("等待眼镜图像")
+        try:
+            while True:
+                image, _ = camera.capture_frame_with_metadata()
+                if image is not None:
+                    break
+                time.sleep(0.2)
+        except BaseException:
+            imu.stop()
+            camera.release()
+            raise
     checks = check_sensors(gps, imu, camera)
     for check in checks:
         LOGGER.info("preflight %s: ready=%s %s", check.name, check.ready, check.detail)
     # IMU + GPS are mandatory; the camera/vio source (ROS /cam0/image_raw from
     # the VINS bridge) is best-effort and may not be publishing yet when we
     # start. Record anyway; anchors/vio fill in as those topics appear.
-    require_ready([check for check in checks if check.name != "camera"])
+    try:
+        require_ready(checks if args.image_sequence else [check for check in checks if check.name != "camera"])
+    except Exception:
+        imu.stop()
+        if vio is not None:
+            vio.close()
+        if camera is not None:
+            camera.release()
+        raise
     for check in checks:
         if check.name == "camera" and not check.ready:
             LOGGER.warning(
@@ -182,6 +282,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.vio_topic:
             metadata["vio_topic"] = args.vio_topic
         with AsyncSessionWriter(config["routes_dir"], args.route_id, metadata) as writer:
+            image_recorder = None
+            if args.image_sequence:
+                image_recorder = ImageSequenceRecorder(writer)
+                camera.frame_callback = image_recorder.capture
             anchor_capture = None
             if camera is not None:
                 anchor_capture = LiveAnchorCapture(
@@ -190,14 +294,30 @@ def main(argv: list[str] | None = None) -> int:
                     turn_angle_deg=float(config["anchors"]["turn_angle_deg"]),
                     blur_threshold=float(config["anchors"]["blur_threshold"]),
                 )
-            recorder = SensorRecorder(writer, gps, imu, args.gps_interval, anchor_capture, vio)
-            LOGGER.info("开始记录路线 %s，结束时按 Ctrl+C", args.route_id)
-            interval = 1.0 / args.poll_hz
-            while running:
-                recorder.step()
-                time.sleep(interval)
-            if anchor_capture is not None:
-                anchor_capture.finalize(imu.get_heading(require_ready=False))
+            try:
+                recorder = SensorRecorder(writer, gps, imu, args.gps_interval, anchor_capture, vio)
+                LOGGER.info("开始记录路线 %s，结束时按 Ctrl+C", args.route_id)
+                interval = 1.0 / args.poll_hz
+                while running:
+                    recorder.step()
+                    if image_recorder is not None:
+                        image_recorder.check(camera)
+                    time.sleep(interval)
+                if anchor_capture is not None:
+                    try:
+                        anchor_capture.finalize(imu.get_heading(require_ready=False))
+                    except (OSError, cv2.error) as exc:
+                        LOGGER.warning("终点锚点图片保存失败：%s", exc)
+            finally:
+                if image_recorder is not None:
+                    sequence_camera = camera
+                    camera = None
+                    sequence_camera.release()
+                    image_recorder.check(sequence_camera, check_stall=False)
+            if image_recorder is not None:
+                if image_recorder.count < 2:
+                    raise RuntimeError("路线图像不足两帧，无法用于 LoTIS 跟随")
+                LOGGER.info("已保存 %d 张路线图像到 %s", image_recorder.count, image_recorder.directory)
     finally:
         imu.stop()
         if vio is not None:

@@ -1,0 +1,153 @@
+"""Run LoTIS live navigation with the shared walkable-segmentation guard."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+
+from lotis import memory_nav as lotis
+from memory_nav.config import load_config
+from memory_nav.interaction.voice_prompt import Prompt, VoicePlaybackWorker, VoicePromptScheduler
+from memory_nav.replay.replay_nav_seg import build_guard, parse_args as parse_seg_args
+
+LOGGER = logging.getLogger(__name__)
+
+
+async def wait_for_frame_mask(provider, frame_id, deadline):
+    """Wait for the current frame without submitting it again."""
+    while time.monotonic() < deadline:
+        observation = provider.latest_observation()
+        if observation is not None and observation.frame_id == frame_id:
+            return observation
+        await asyncio.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+    return None
+
+
+async def follow_live(args, navigate, visualize):
+    client = await lotis.connect_gateway(args.blind_nav_server)
+    seg_options = ["--route-id", "lotis", "--seg-online"]
+    run_dir = os.environ.get("LOTIS_RUN_DIR")
+    if run_dir:
+        seg_options += ["--seg-socket", str(Path(run_dir) / "catseg.sock")]
+    seg_args = parse_seg_args(seg_options)
+    guard = build_guard(seg_args, load_config(args.memory_nav_config))
+    guard.provider.start()
+    LOGGER.info("CAT-Seg 启动状态 %s", guard.provider.diagnostics())
+    scheduler = VoicePromptScheduler(args.speech_interval)
+    speaker = VoicePlaybackWorker(
+        lambda text: asyncio.run(client.play_text(text, need_feedback=False))
+    )
+    frame_stats = {"frames": 0, "stale_frames": 0, "last_frame": None, "last_frame_at": None,
+                   "frame_age_ms": None, "lotis_inference_ms": None, "last_status": None}
+
+    async def log_status():
+        while True:
+            await asyncio.sleep(5)
+            stats = dict(frame_stats)
+            last_frame_at = stats.pop("last_frame_at")
+            stats["seconds_since_frame"] = (
+                None if last_frame_at is None else round(time.monotonic() - last_frame_at, 2)
+            )
+            LOGGER.info("LoTIS 状态 %s CAT-Seg 状态 %s", stats, guard.provider.diagnostics())
+
+    status_task = asyncio.create_task(log_status())
+    try:
+        async for image, frame, received_at in lotis.camera_frames(
+            client, args.poll_interval, args.max_frame_age
+        ):
+            captured_at = time.monotonic() - max(0.0, (time.time_ns() - received_at) / 1e9)
+            frame_stats.update(
+                frames=frame_stats["frames"] + 1,
+                last_frame=frame,
+                last_frame_at=time.monotonic(),
+                frame_age_ms=round((time.time_ns() - received_at) / 1e6, 1),
+            )
+            rgb = np.asarray(image)
+            frame_id = str(frame)
+            guard.provider.get_observation(frame_id, rgb, captured_at_s=captured_at)
+            inference_started = time.monotonic()
+            result, instruction = navigate(image)
+            frame_stats["lotis_inference_ms"] = round((time.monotonic() - inference_started) * 1000, 1)
+            instruction = dict(instruction)
+            prompts = []
+            if instruction["status"] == "direction":
+                wait_started = time.monotonic()
+                deadline = captured_at + min(
+                    args.max_frame_age, guard.provider.max_mask_age_s
+                )
+                observation = await wait_for_frame_mask(guard.provider, frame_id, deadline)
+                frame_stats["mask_wait_ms"] = round((time.monotonic() - wait_started) * 1000, 1)
+                decision = None
+                if observation is not None and lotis.frame_is_fresh(received_at, args.max_frame_age):
+                    decision = guard.apply(
+                        instruction["clock"], instruction["instruction"], frame_id,
+                        require_same_frame=True,
+                    )
+                    if (
+                        not lotis.frame_is_fresh(received_at, args.max_frame_age)
+                        or observation.age_s() > guard.provider.max_mask_age_s
+                    ):
+                        decision = None
+                if decision is None:
+                    if not lotis.frame_is_fresh(received_at, args.max_frame_age):
+                        frame_stats["stale_frames"] += 1
+                    instruction.update(status="mask_unavailable", clock=None, instruction="前方画面未更新，请停止前进")
+                else:
+                    instruction.update(
+                        clock=decision.command_clock,
+                        instruction=decision.command_text,
+                        segmentation=decision.result.to_dict(),
+                        segmentation_frame=observation.frame_id,
+                        segmentation_age_ms=round(observation.age_s() * 1000, 1),
+                    )
+                    prompts.extend(decision.prompts)
+            else:
+                instruction["instruction"] = "未找到有效路线，请停止前进"
+            frame_stats["last_status"] = instruction["status"]
+            if not prompts:
+                prompt = scheduler.request(
+                    Prompt(f"lotis:{instruction['status']}:{instruction.get('clock')}", instruction["instruction"], 2),
+                    time.monotonic(),
+                )
+                if prompt is not None:
+                    prompts.append(prompt)
+            for prompt in prompts:
+                speaker.submit(prompt)
+            print(json.dumps({"query": frame, **instruction, "prompts": [asdict(p) for p in prompts]}, ensure_ascii=False), flush=True)
+            if args.visualize is not None:
+                visualize(image, result, instruction, f"frame_{received_at}_{frame}.jpg")
+            if args.once:
+                return
+    finally:
+        status_task.cancel()
+        try:
+            await status_task
+        except asyncio.CancelledError:
+            pass
+        LOGGER.info("LoTIS 停止，最终状态 %s CAT-Seg 状态 %s", frame_stats, guard.provider.diagnostics())
+        guard.close()
+        speaker.close()
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Reuse LoTIS argument validation, model loading and route encoding.
+    memory_nav_config = sys.argv.pop(1)
+    args = lotis.parse_args()
+    args.memory_nav_config = memory_nav_config
+    LOGGER.info("LoTIS 启动 trajectory=%s hfov_deg=%s config=%s run_dir=%s",
+                args.trajectory, args.hfov_deg, memory_nav_config, os.environ.get("LOTIS_RUN_DIR"))
+    lotis.follow_live = follow_live
+    lotis.run(args)
+
+
+if __name__ == "__main__":
+    main()

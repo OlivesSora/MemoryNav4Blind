@@ -27,3 +27,4 @@ routes/*/follow_output/follow-20260917_*/
 !calibration/collect_calibration.py
 
 routes
+analysis

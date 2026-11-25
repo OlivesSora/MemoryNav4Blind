@@ -50,6 +50,7 @@ class SegmentationGuard:
     def _get_mask_and_frame(
         self, frame_id: str, frame: Optional[np.ndarray],
         captured_at_s: Optional[float] = None,
+        require_same_frame: bool = False,
     ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """Return a mask with the exact source frame used to infer it."""
         get_observation = getattr(self.provider, "get_observation", None)
@@ -60,10 +61,14 @@ class SegmentationGuard:
             )
             if observation is None:
                 return None, None
+            if require_same_frame and str(observation.frame_id) != str(frame_id):
+                return None, None
             return (
                 np.asarray(observation.mask).astype(bool),
                 observation.frame,
             )
+        if require_same_frame:
+            return None, None
         return self.provider.get_mask(frame_id, frame), frame
 
     def _text_for(self, result: SegmentationResult, command_text: str) -> str:
@@ -81,8 +86,11 @@ class SegmentationGuard:
         frame: Optional[np.ndarray] = None,
         now_s: Optional[float] = None,
         captured_at_s: Optional[float] = None,
+        require_same_frame: bool = False,
     ) -> Optional[SegmentationDecision]:
-        mask, source_frame = self._get_mask_and_frame(frame_id, frame, captured_at_s)
+        mask, source_frame = self._get_mask_and_frame(
+            frame_id, frame, captured_at_s, require_same_frame
+        )
         if mask is None:
             return None
         result = self.avoidance.evaluate(command_clock, mask)

@@ -7,13 +7,16 @@ CONDA_SH="${CONDA_SH:-$HOME/anaconda3/etc/profile.d/conda.sh}"
 SESSION_NAME="${SESSION_NAME:-memory-nav-record}"
 GPS_READY_TIMEOUT="${GPS_READY_TIMEOUT:-180}"
 
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1,::1"
+export no_proxy="${no_proxy:+$no_proxy,}localhost,127.0.0.1,::1"
+
 usage() {
     cat <<'HELP'
 用法：
   bash memory_nav/scripts/quick_start_recording.sh --route-id ID [--config FILE] [--camera] [--attach]
 
-启动 GPS 服务，等待定位后录制 GPS 和 IMU。录制窗格按 Ctrl+C 后自动构建参考路线。
---camera 通过 Rokid 眼镜额外记录锚点图像；--attach 启动后进入 tmux 会话。
+启动 GPS 服务，录制 GPS、IMU 和 Rokid 连续图像。按 Ctrl+C 后自动构建参考路线。
+--attach 启动后进入 tmux 会话。
 --config 的相对路径以 blind-nav 项目根目录为基准。
 
 环境变量：SESSION_NAME（默认 memory-nav-record）、CONDA_SH、GPS_READY_TIMEOUT（默认 180 秒）。
@@ -22,7 +25,6 @@ HELP
 
 route_id=""
 config=""
-camera=false
 attach=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -38,7 +40,7 @@ while [[ $# -gt 0 ]]; do
             fi
             shift 2
             ;;
-        --camera) camera=true; shift ;;
+        --camera) shift ;;
         --attach) attach=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) echo "未知参数：$1" >&2; usage >&2; exit 2 ;;
@@ -86,13 +88,12 @@ print(route_dir)
 PY
 )"
 
-if [[ "$camera" == true ]]; then
-    command -v adb >/dev/null || { echo "缺少命令：adb" >&2; exit 1; }
-    adb start-server >/dev/null
-    adb reverse tcp:9989 tcp:9989
-fi
+command -v adb >/dev/null || { echo "缺少命令：adb" >&2; exit 1; }
+adb start-server >/dev/null
+adb reverse tcp:9989 tcp:9989
 
 gps_pane="$(tmux new-session -d -P -F '#{pane_id}' -s "$SESSION_NAME" -n recording \
+    -e "NO_PROXY=$NO_PROXY" -e "no_proxy=$no_proxy" \
     -c "$PROJECT_ROOT" bash -c "${activate}exec python3 utils/gps_server.py")"
 trap 'tmux kill-session -t "=$SESSION_NAME" 2>/dev/null || true' EXIT
 trap 'exit 130' INT
@@ -126,10 +127,7 @@ with urlopen("http://127.0.0.1:9000/gps", timeout=2) as response:
 done
 
 route_args=(--route-id "$route_id" "${config_args[@]}")
-record_args=("${route_args[@]}")
-if [[ "$camera" == true ]]; then
-    record_args+=(--camera)
-fi
+record_args=("${route_args[@]}" --camera --image-sequence)
 printf -v record '%q ' bash "$SCRIPT_DIR/start_recording.sh" "${record_args[@]}"
 printf -v build '%q ' bash "$SCRIPT_DIR/build_reference.sh" "${route_args[@]}"
 printf -v check '%q ' python3 -c '

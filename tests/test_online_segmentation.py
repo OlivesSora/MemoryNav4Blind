@@ -260,6 +260,28 @@ class GuardVisualizerTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(np.array_equal(calls[0][0], source_frame))
 
+    def test_guard_rejects_a_mask_from_a_different_frame_when_required(self):
+        class ObservationProvider:
+            def __init__(self):
+                self.frame_id = "older"
+
+            def get_observation(self, frame_id, frame=None):
+                now = time.monotonic()
+                return MaskObservation(
+                    frame_id=self.frame_id,
+                    captured_at_s=now,
+                    completed_at_s=now,
+                    frame=np.zeros((100, 100, 3), dtype=np.uint8),
+                    mask=left_half_mask(),
+                    inference_s=0.01,
+                )
+
+        provider = ObservationProvider()
+        guard = SegmentationGuard(SegmentationAvoidance(SegmentationConfig()), provider)
+        self.assertIsNone(guard.apply(12, "前进", "current", require_same_frame=True))
+        provider.frame_id = "current"
+        self.assertIsNotNone(guard.apply(12, "前进", "current", require_same_frame=True))
+
 class GuardObserveTests(unittest.TestCase):
     def test_observe_returns_starting_without_mask(self):
         guard = SegmentationGuard(
