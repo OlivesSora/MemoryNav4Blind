@@ -41,4 +41,6 @@ bash memory_nav/scripts/quick_start_seg.sh \
 
 示例中的 109 度需要替换为实际标定值。两种跟随方法均启用 CAT-Seg 避障。
 
+LoTIS 连续三次将路线最后一张参考图识别为当前位置时，会播报“已到达目的地”并结束跟随。
+
 LoTIS 启动后会显示日志目录，`run.log` 记录导航状态、图像和推理耗时，`catseg.log` 记录分割进程错误。每次启动使用新的日志目录。

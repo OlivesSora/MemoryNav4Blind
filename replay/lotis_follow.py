@@ -21,6 +21,25 @@ from memory_nav.replay.replay_nav_seg import build_guard, parse_args as parse_se
 LOGGER = logging.getLogger(__name__)
 
 
+class GoalDetector:
+    """Confirm that LoTIS repeatedly matches the final reference image."""
+
+    def __init__(self, goal_frame, confirmations=3):
+        self.goal_frame = goal_frame
+        self.confirmations = confirmations
+        self.consecutive = 0
+
+    def update(self, instruction, fresh):
+        at_goal = (
+            fresh
+            and instruction.get("status") == "direction"
+            and not instruction.get("visibility_fallback", True)
+            and instruction.get("matched_frame") == self.goal_frame
+        )
+        self.consecutive = self.consecutive + 1 if at_goal else 0
+        return self.consecutive >= self.confirmations
+
+
 async def wait_for_frame_mask(provider, frame_id, deadline):
     """Wait for the current frame without submitting it again."""
     while time.monotonic() < deadline:
@@ -33,6 +52,10 @@ async def wait_for_frame_mask(provider, frame_id, deadline):
 
 async def follow_live(args, navigate, visualize):
     client = await lotis.connect_gateway(args.blind_nav_server)
+    reference = lotis.list_image_files(args.trajectory)
+    if len(reference) < 2:
+        raise ValueError("参考路线至少需要两张图像")
+    goal_detector = GoalDetector(reference[-1].name)
     seg_options = ["--route-id", "lotis", "--seg-online"]
     run_dir = os.environ.get("LOTIS_RUN_DIR")
     if run_dir:
@@ -77,6 +100,17 @@ async def follow_live(args, navigate, visualize):
             result, instruction = navigate(image)
             frame_stats["lotis_inference_ms"] = round((time.monotonic() - inference_started) * 1000, 1)
             instruction = dict(instruction)
+            if goal_detector.update(instruction, lotis.frame_is_fresh(received_at, args.max_frame_age)):
+                instruction.update(status="completed", clock=None, instruction="已到达目的地")
+                frame_stats["last_status"] = "completed"
+                prompt = Prompt("lotis:arrival", instruction["instruction"], 100)
+                if not speaker.submit(prompt):
+                    await client.play_text(prompt.text, need_feedback=False)
+                else:
+                    await asyncio.to_thread(speaker.join)
+                print(json.dumps({"query": frame, **instruction, "prompts": [asdict(prompt)]}, ensure_ascii=False), flush=True)
+                LOGGER.info("LoTIS 已到达路线终点 %s", goal_detector.goal_frame)
+                break
             prompts = []
             if instruction["status"] == "direction":
                 wait_started = time.monotonic()
