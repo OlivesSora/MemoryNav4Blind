@@ -117,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.poll_hz <= 0:
         parser.error("--poll-hz must be positive")
+    logging.basicConfig(level=logging.INFO)
     config = load_config(args.config)
     from utils.gps import GPS
 
@@ -190,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
                     blur_threshold=float(config["anchors"]["blur_threshold"]),
                 )
             recorder = SensorRecorder(writer, gps, imu, args.gps_interval, anchor_capture, vio)
+            LOGGER.info("开始记录路线 %s，结束时按 Ctrl+C", args.route_id)
             interval = 1.0 / args.poll_hz
             while running:
                 recorder.step()

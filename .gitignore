@@ -25,3 +25,5 @@ routes/*/follow_output/follow-20260917_*/
 !calibration/android_capture.py
 !calibration/android_prepare.py
 !calibration/collect_calibration.py
+
+routes
