@@ -51,7 +51,7 @@ segmentation:
   mask_dir: null
   origin_x_ratio: 0.5
   origin_y_ratio: 1.0
-  radius_ratio: 0.15
+  radius_ratio: 0.20
   inner_radius_ratio: 0.05
   half_width_deg: 15.0
   max_obstacle_ratio: 0.005

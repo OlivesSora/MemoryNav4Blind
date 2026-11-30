@@ -15,8 +15,12 @@ import numpy as np
 
 from lotis import memory_nav as lotis
 from memory_nav.config import load_config
-from memory_nav.interaction.voice_prompt import Prompt, VoicePlaybackWorker, VoicePromptScheduler
+from memory_nav.interaction.voice_prompt import Prompt
 from memory_nav.replay.replay_nav_seg import build_guard, parse_args as parse_seg_args
+from memory_nav.replay.lotis_route_reliability import (
+    DEVIATION_PROMPT, DEVIATION_PROMPT_KEY, NO_ROUTE_PROMPT, STALE_FRAME_PROMPT,
+    LoTISRouteMonitor, trusted_forward_target,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -50,12 +54,40 @@ async def wait_for_frame_mask(provider, frame_id, deadline):
     return None
 
 
+def trusted_direction(result, reference, closest, hfov_deg):
+    guidance = trusted_forward_target(result.distances, result.coords, closest, hfov_deg)
+    if guidance is None:
+        return {"status": "no_match", "clock": None}
+    target, angle, clock = guidance
+    return {
+        "status": "direction",
+        "matched_frame": reference[closest].name,
+        "target_frame": reference[target].name,
+        "target_coords": result.coords[target].tolist(),
+        "target_visibility": round(float(result.visibility[target]), 4),
+        "target_distance": round(float(result.distances[target]), 4),
+        "angle_deg": round(angle, 2),
+        "clock": clock,
+        "instruction": f"{clock}点方向直行",
+    }
+
+
+async def send_prompts(client, prompts):
+    for prompt in prompts:
+        try:
+            await client.play_text(prompt.text, need_feedback=False)
+        except RuntimeError:
+            LOGGER.exception("LoTIS 播报请求发送失败 %s", prompt.key)
+
+
 async def follow_live(args, navigate, visualize):
     client = await lotis.connect_gateway(args.blind_nav_server)
     reference = lotis.list_image_files(args.trajectory)
     if len(reference) < 2:
         raise ValueError("参考路线至少需要两张图像")
     goal_detector = GoalDetector(reference[-1].name)
+    route_monitor = LoTISRouteMonitor()
+    keyframes = None
     seg_options = ["--route-id", "lotis", "--seg-online"]
     run_dir = os.environ.get("LOTIS_RUN_DIR")
     if run_dir:
@@ -65,10 +97,6 @@ async def follow_live(args, navigate, visualize):
     guard = build_guard(seg_args, load_config(args.memory_nav_config))
     guard.provider.start()
     LOGGER.info("CAT-Seg 启动状态 %s", guard.provider.diagnostics())
-    scheduler = VoicePromptScheduler(args.speech_interval)
-    speaker = VoicePlaybackWorker(
-        lambda text: asyncio.run(client.play_text(text, need_feedback=False))
-    )
     frame_stats = {"frames": 0, "stale_frames": 0, "last_frame": None, "last_frame_at": None,
                    "frame_age_ms": None, "lotis_inference_ms": None, "last_status": None}
 
@@ -101,19 +129,45 @@ async def follow_live(args, navigate, visualize):
             result, instruction = navigate(image)
             frame_stats["lotis_inference_ms"] = round((time.monotonic() - inference_started) * 1000, 1)
             instruction = dict(instruction)
-            if goal_detector.update(instruction, lotis.frame_is_fresh(received_at, args.max_frame_age)):
+            fresh = lotis.frame_is_fresh(received_at, args.max_frame_age)
+            distances = result.distances if result is not None else None
+            memory = route_monitor.update(distances, frame_id=received_at, fresh=fresh)
+            instruction.update(
+                memory_state=memory.state,
+                memory_reason=memory.reason,
+                memory_nearest_indices=memory.nearest_indices,
+                memory_nearest_distances=memory.nearest_distances,
+                memory_local_indices=memory.local_indices,
+                memory_local_distances=memory.local_distances,
+                memory_last_trusted_index=route_monitor.last_trusted_index,
+                memory_consistent_count=route_monitor.consistent_count,
+                memory_missing_count=route_monitor.missing_count,
+                deviation_active=memory.state == "deviation",
+            )
+            trusted_goal = memory.supported and memory.matched_index == len(distances) - 1
+            at_goal = goal_detector.update(instruction, trusted_goal)
+            if at_goal and memory.can_guide:
                 instruction.update(status="completed", clock=None, instruction="已到达目的地")
                 frame_stats["last_status"] = "completed"
                 prompt = Prompt("lotis:arrival", instruction["instruction"], 100)
-                if not speaker.submit(prompt):
-                    await client.play_text(prompt.text, need_feedback=False)
-                else:
-                    await asyncio.to_thread(speaker.join)
+                await send_prompts(client, [prompt])
                 print(json.dumps({"query": frame, **instruction, "prompts": [asdict(prompt)]}, ensure_ascii=False), flush=True)
                 LOGGER.info("LoTIS 已到达路线终点 %s", goal_detector.goal_frame)
                 break
+            if memory.can_guide:
+                if keyframes is None:
+                    # LoTIS's live entry point uniformly subsamples this sorted reference list.
+                    selected = np.linspace(0, len(reference) - 1, len(distances), dtype=int)
+                    keyframes = [reference[i] for i in selected]
+                instruction.update(trusted_direction(result, keyframes, memory.matched_index, args.hfov_deg))
             prompts = []
-            if instruction["status"] == "direction":
+            if not fresh or memory.reason == "duplicate_frame":
+                frame_stats["stale_frames"] += 1
+                instruction.update(status="mask_unavailable", clock=None, instruction=STALE_FRAME_PROMPT)
+            elif memory.should_warn_deviation:
+                instruction.update(status="deviation", clock=None, instruction=DEVIATION_PROMPT)
+                prompts.append(Prompt(DEVIATION_PROMPT_KEY, DEVIATION_PROMPT, 95))
+            elif instruction["status"] == "direction":
                 wait_started = time.monotonic()
                 deadline = captured_at + min(
                     args.max_frame_age, guard.provider.max_mask_age_s
@@ -134,7 +188,7 @@ async def follow_live(args, navigate, visualize):
                 if decision is None:
                     if not lotis.frame_is_fresh(received_at, args.max_frame_age):
                         frame_stats["stale_frames"] += 1
-                    instruction.update(status="mask_unavailable", clock=None, instruction="前方画面未更新，请停止前进")
+                    instruction.update(status="mask_unavailable", clock=None, instruction=STALE_FRAME_PROMPT)
                 else:
                     instruction.update(
                         clock=decision.command_clock,
@@ -145,17 +199,12 @@ async def follow_live(args, navigate, visualize):
                     )
                     prompts.extend(decision.prompts)
             else:
-                instruction["instruction"] = "未找到有效路线，请停止前进"
+                instruction["instruction"] = NO_ROUTE_PROMPT
             frame_stats["last_status"] = instruction["status"]
             if not prompts:
-                prompt = scheduler.request(
-                    Prompt(f"lotis:{instruction['status']}:{instruction.get('clock')}", instruction["instruction"], 2),
-                    time.monotonic(),
-                )
-                if prompt is not None:
-                    prompts.append(prompt)
-            for prompt in prompts:
-                speaker.submit(prompt)
+                prompts.append(Prompt(f"lotis:{instruction['status']}:{instruction.get('clock')}",
+                                      instruction["instruction"], 2))
+            await send_prompts(client, prompts)
             print(json.dumps({"query": frame, **instruction, "prompts": [asdict(p) for p in prompts]}, ensure_ascii=False), flush=True)
             if args.visualize is not None:
                 visualize(image, result, instruction, f"frame_{received_at}_{frame}.jpg")
@@ -169,7 +218,6 @@ async def follow_live(args, navigate, visualize):
             pass
         LOGGER.info("LoTIS 停止，最终状态 %s CAT-Seg 状态 %s", frame_stats, guard.provider.diagnostics())
         guard.close()
-        speaker.close()
 
 
 def main():

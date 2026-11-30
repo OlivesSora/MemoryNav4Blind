@@ -99,6 +99,12 @@ class SegmentationGuard:
                 self.visualizer(source_frame, result, self.avoidance.mapper, mask)
             except Exception as exc:  # Visualization must never break navigation.
                 LOGGER.warning("segmentation visualization failed: %s", exc)
+        return self.decision_for_result(result, command_text, now_s)
+
+    def decision_for_result(
+        self, result: SegmentationResult, command_text: str, now_s: float | None = None,
+    ) -> SegmentationDecision:
+        """Choose the command and voice requests from an evaluated direction."""
         text = self._text_for(result, command_text)
         override_used = result.fallback_used or result.warning == "no_walkable"
         now = time.monotonic() if now_s is None else now_s

@@ -86,6 +86,7 @@ class SegmentationAvoidance:
     def __init__(self, config: SegmentationConfig | None = None):
         self.config = config or SegmentationConfig()
         self.mapper = self.config.mapper()
+        self.forward_hours = tuple(normalize_clock(hour) for hour in self.config.forward_hours)
 
     def _feasible(self, clearance) -> bool:
         if clearance.wedge_pixels <= 0:
@@ -100,8 +101,7 @@ class SegmentationAvoidance:
         command_clock: int | str,
         walkable_mask: np.ndarray,
     ) -> SegmentationResult:
-        command = normalize_clock(command_clock)
-        forward = tuple(normalize_clock(hour) for hour in self.config.forward_hours)
+        forward = self.forward_hours
         clearances = self.mapper.hour_clearance(walkable_mask, forward)
         clear_distances = {
             hour: clearances[hour].clear_distance for hour in forward
@@ -112,7 +112,20 @@ class SegmentationAvoidance:
         walkable_hours = tuple(
             hour for hour in forward if self._feasible(clearances[hour])
         )
+        return self.evaluate_walkable_hours(command_clock, walkable_hours, clear_distances, obstacle_pixels)
 
+    def evaluate_walkable_hours(
+        self,
+        command_clock: int | str,
+        walkable_hours: tuple[int, ...],
+        clear_distances: dict[int, float] | None = None,
+        obstacle_pixels: dict[int, int] | None = None,
+    ) -> SegmentationResult:
+        """Apply the direction policy to sectors already evaluated for walkability."""
+        command = normalize_clock(command_clock)
+        forward = self.forward_hours
+        clear_distances = {} if clear_distances is None else clear_distances
+        obstacle_pixels = {} if obstacle_pixels is None else obstacle_pixels
         if command not in forward:
             return SegmentationResult(
                 command_clock=command,
