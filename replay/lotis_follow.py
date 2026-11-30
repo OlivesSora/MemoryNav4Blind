@@ -59,7 +59,8 @@ async def follow_live(args, navigate, visualize):
     seg_options = ["--route-id", "lotis", "--seg-online"]
     run_dir = os.environ.get("LOTIS_RUN_DIR")
     if run_dir:
-        seg_options += ["--seg-socket", str(Path(run_dir) / "catseg.sock")]
+        seg_options += ["--seg-socket", str(Path(run_dir) / "catseg.sock"),
+                        "--seg-vis-dir", str(Path(run_dir) / "seg_online")]
     seg_args = parse_seg_args(seg_options)
     guard = build_guard(seg_args, load_config(args.memory_nav_config))
     guard.provider.start()

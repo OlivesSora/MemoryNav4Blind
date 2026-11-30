@@ -10,7 +10,6 @@ import re
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +17,19 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from memory_nav.config import PROJECT_ROOT, load_config
 from memory_nav.recording.session_writer import validate_route_id
+
+
+def create_run_dir(analysis, method):
+    run_name = f"intent-{method}-{datetime.now():%Y%m%d_%H%M%S}"
+    run_dir = analysis / run_name
+    suffix = 1
+    while True:
+        try:
+            run_dir.mkdir()
+            return run_dir
+        except FileExistsError:
+            run_dir = analysis / f"{run_name}_{suffix}"
+            suffix += 1
 
 
 class Dispatcher:
@@ -88,7 +100,7 @@ class Dispatcher:
                 config = load_config(self.config)
                 config["routes_dir"] = str(route.parent)
                 # Keep the config for the lifetime of the child and for diagnostics.
-                run_dir = Path(tempfile.mkdtemp(prefix="intent-gps-", dir=analysis))
+                run_dir = create_run_dir(analysis, "gps")
                 run_config = run_dir / "config.yaml"
                 run_config.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
                 command = ["bash", str(PROJECT_ROOT / "memory_nav/scripts/follow_reference_trajectory_seg.sh"), "--route-id", route.name, "--config", str(run_config), "--seg-backend", "tensorrt", "--seg-device", "cuda", "--log-dir", str(run_dir)]
@@ -100,16 +112,7 @@ class Dispatcher:
                 python = self.lotis_dir / ".venv/bin/python"
                 if not python.is_file():
                     raise ValueError(f"LoTIS Python 不存在：{python}")
-                run_name = f"intent-lotis-{datetime.now():%Y%m%d_%H%M%S}"
-                run_dir = analysis / run_name
-                suffix = 1
-                while True:
-                    try:
-                        run_dir.mkdir()
-                        break
-                    except FileExistsError:
-                        run_dir = analysis / f"{run_name}_{suffix}"
-                        suffix += 1
+                run_dir = create_run_dir(analysis, "lotis")
                 env["LOTIS_RUN_DIR"] = str(run_dir)
                 env["PYTHONPATH"] = os.pathsep.join((str(PROJECT_ROOT), str(self.lotis_dir), env.get("PYTHONPATH", "")))
                 command = [str(python), "-m", "memory_nav.replay.lotis_follow", str(self.config), "--trajectory", str(images), "--hfov-deg", str(self.hfov), "--live", "--blind-nav-server", str(self.server_dir)]
