@@ -9,6 +9,12 @@
 ```bash
 bash memory_nav/scripts/quick_start_recording.sh --route-id b7_b8 --attach
 
+bash memory_nav/scripts/quick_start_recording.sh --route-id b7_baiweiji --attach
+
+bash memory_nav/scripts/quick_start_recording.sh --route-id cunweihui_market --attach
+
+bash memory_nav/scripts/quick_start_recording.sh --route-id huarun_SubwayC --attach
+
 tmux kill-session -t =memory-nav-record
 ```
 

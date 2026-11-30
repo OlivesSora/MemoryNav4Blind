@@ -221,7 +221,17 @@ fi
 
 if [[ "$method" == lotis ]]; then
     mkdir -p "$DEVICE_DIR/memory_nav/analysis"
-    log_dir="$(mktemp -d "$DEVICE_DIR/memory_nav/analysis/lotis-$(date +%Y%m%d-%H%M%S)-XXXXXX")"
+    log_base="$DEVICE_DIR/memory_nav/analysis/lotis-$(date +%Y%m%d_%H%M%S)"
+    log_dir="$log_base"
+    suffix=1
+    while ! mkdir "$log_dir" 2>/dev/null; do
+        if [[ ! -e "$log_dir" ]]; then
+            echo "无法创建 LoTIS 日志目录：$log_dir" >&2
+            exit 1
+        fi
+        log_dir="${log_base}_${suffix}"
+        suffix=$((suffix + 1))
+    done
     printf -v nav_command 'export PYTHONPATH=%q LOTIS_RUN_DIR=%q PYTHONUNBUFFERED=1; exec > >(tee -a %q) 2>&1; exec %q -m memory_nav.replay.lotis_follow %q --trajectory %q --hfov-deg %q --live --blind-nav-server %q' \
         "$DEVICE_DIR:$LOTIS_DIR" "$log_dir" "$log_dir/run.log" "$LOTIS_DIR/.venv/bin/python" "$config" "$trajectory" "$hfov" "$SERVER_DIR"
     tmux respawn-pane -k -t "$nav_pane" -c "$LOTIS_DIR" bash -c "$nav_command"
