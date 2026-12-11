@@ -21,6 +21,7 @@ from memory_nav.replay.lotis_route_reliability import (
     DEVIATION_PROMPT, DEVIATION_PROMPT_KEY, NO_ROUTE_PROMPT, STALE_FRAME_PROMPT,
     LoTISRouteMonitor, trusted_forward_target,
 )
+from memory_nav.replay.instruction_smoothing import DirectionSmoother
 
 LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ async def follow_live(args, navigate, visualize):
         raise ValueError("参考路线至少需要两张图像")
     goal_detector = GoalDetector(reference[-1].name)
     route_monitor = LoTISRouteMonitor()
+    direction_smoother = DirectionSmoother(confirmations=2)
     keyframes = None
     seg_options = ["--route-id", "lotis", "--seg-online"]
     run_dir = os.environ.get("LOTIS_RUN_DIR")
@@ -162,12 +164,19 @@ async def follow_live(args, navigate, visualize):
                 instruction.update(trusted_direction(result, keyframes, memory.matched_index, args.hfov_deg))
             prompts = []
             if not fresh or memory.reason == "duplicate_frame":
+                direction_smoother.reset_candidate()
                 frame_stats["stale_frames"] += 1
                 instruction.update(status="mask_unavailable", clock=None, instruction=STALE_FRAME_PROMPT)
             elif memory.should_warn_deviation:
+                direction_smoother.reset_candidate()
                 instruction.update(status="deviation", clock=None, instruction=DEVIATION_PROMPT)
                 prompts.append(Prompt(DEVIATION_PROMPT_KEY, DEVIATION_PROMPT, 95))
             elif instruction["status"] == "direction":
+                raw_direction_clock = instruction["clock"]
+                instruction["raw_direction_clock"] = raw_direction_clock
+                smoothed_clock = direction_smoother.preview(raw_direction_clock)
+                instruction["clock"] = smoothed_clock
+                instruction["instruction"] = f"{smoothed_clock}点方向直行"
                 wait_started = time.monotonic()
                 deadline = captured_at + min(
                     args.max_frame_age, guard.provider.max_mask_age_s
@@ -186,10 +195,12 @@ async def follow_live(args, navigate, visualize):
                     ):
                         decision = None
                 if decision is None:
+                    direction_smoother.reset_candidate()
                     if not lotis.frame_is_fresh(received_at, args.max_frame_age):
                         frame_stats["stale_frames"] += 1
                     instruction.update(status="mask_unavailable", clock=None, instruction=STALE_FRAME_PROMPT)
                 else:
+                    direction_smoother.update(raw_direction_clock)
                     instruction.update(
                         clock=decision.command_clock,
                         instruction=decision.command_text,
@@ -199,6 +210,7 @@ async def follow_live(args, navigate, visualize):
                     )
                     prompts.extend(decision.prompts)
             else:
+                direction_smoother.reset_candidate()
                 instruction["instruction"] = NO_ROUTE_PROMPT
             frame_stats["last_status"] = instruction["status"]
             if not prompts:

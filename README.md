@@ -347,7 +347,7 @@ segmentation           分割避障结果（仅 replay_nav_seg，见 16.8）
 
 语音由 `utils.voice.TextToSpeechPlayer` 在后台队列播放，不阻塞匹配。为**避免太频繁**：
 - 同一条提示受 `voice.cooldown_s`（默认 10s）冷却；
-- 方向播报的 key 为 `direction:<钟点>`，因此**钟点变化会立即播报**，而同一钟点在 `voice.cooldown_s` 内不重复（见 `replay_nav.py`）。直线段保持同一钟点，不会反复唠叨。
+- 普通方向指令经两帧连续确认后才切换钟点，降低定位噪声导致的左右抖动；CAT-Seg 避障改向、停步和状态提示立即生效。方向播报的 key 为 `direction:<钟点>`，同一钟点在 `voice.cooldown_s` 内不重复（见 `replay_nav.py`）。
 - 偏离/恢复、锚点到达等状态提示另算。
 - 分割避障的提示由 `SegmentationGuard` 自己的调度器按 `--seg-cooldown`（默认 5s）冷却，见 16.6。
 

@@ -21,6 +21,7 @@ from memory_nav.models import ReferencePoint
 from memory_nav.recording.session_writer import validate_route_id
 from memory_nav.replay.matcher import RouteMatcher
 from memory_nav.replay.guidance import GuidanceController
+from memory_nav.replay.instruction_smoothing import DirectionSmoother
 from memory_nav.recording.anchor_collector import load_anchors
 from memory_nav.interaction.voice_prompt import VoicePlaybackWorker
 from memory_nav.trajectory.coordinate import LocalFrame
@@ -161,6 +162,7 @@ class FollowGPSLogger:
         match=None,
         voice_queued: bool = False,
         segmentation: dict | None = None,
+        raw_command_clock: str | None = None,
     ) -> None:
         record = {
             "log_time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
@@ -174,6 +176,7 @@ class FollowGPSLogger:
             "gps_action": gps_action,
             "raw_gps_action": gps_action,
             "command_clock": command_clock,
+            "raw_command_clock": raw_command_clock,
             "route_instruction": command,
             "angle_diff": None if match is None else match.heading_error_deg,
             "distance": None if match is None else match.distance_m,
@@ -229,6 +232,7 @@ class ReplayRunner:
         )
         self.voice_worker = None if speaker is None else VoicePlaybackWorker(speaker)
         self.voice_directions = voice_directions
+        self.direction_smoother = DirectionSmoother(confirmations=2)
         self.camera = camera
         self.visual_matcher = visual_matcher
         if gps is None or imu is None:
@@ -339,6 +343,21 @@ class ReplayRunner:
         command_clock, command_text = make_command(
             float(heading), target_heading, math.hypot(delta_east, delta_north)
         )
+        raw_command_clock = command_clock
+        smoother_clock = (
+            self.direction_smoother.preview(raw_command_clock)
+            if self.segmentation_guard is not None
+            else self.direction_smoother.update(raw_command_clock)
+        )
+        if smoother_clock != raw_command_clock:
+            relative = (int(smoother_clock) % 12) * 30.0
+            if relative > 180.0:
+                relative -= 360.0
+            command_clock, command_text = make_command(
+                float(heading), float(heading) + relative, math.hypot(delta_east, delta_north)
+            )
+        else:
+            command_clock = smoother_clock
         segmentation_result = None
         segmentation_prompts: tuple = ()
         decision = None
@@ -366,6 +385,7 @@ class ReplayRunner:
             and decision is None
         )
         if mask_unavailable:
+            self.direction_smoother.reset_candidate()
             segmentation_result = {"status": "mask_unavailable", "mask_ready": False}
             command_clock = None
             command_text = "前方画面未更新，请停止前进"
@@ -384,6 +404,9 @@ class ReplayRunner:
                     self._play((warning,))
                     emitted_prompts.append(warning)
         else:
+            if self.segmentation_guard is not None:
+                # Commit only after this frame has a usable mask/decision.
+                self.direction_smoother.update(raw_command_clock)
             self._play(guidance.prompts)
             emitted_prompts = list(guidance.prompts)
             for prompt in segmentation_prompts:
@@ -410,6 +433,7 @@ class ReplayRunner:
                 match,
                 bool(emitted_prompts),
                 segmentation_result,
+                raw_command_clock=raw_command_clock,
             )
         return {
             **match.to_dict(),
@@ -425,6 +449,7 @@ class ReplayRunner:
             "position_source": "vio" if self.vio_aligner is not None and self.vio_aligner.transform is not None else "gps",
             "target_heading_deg": target_heading,
             "command_clock": command_clock,
+            "raw_command_clock": raw_command_clock,
             "command": command_text,
             "segmentation": segmentation_result,
         }
