@@ -86,6 +86,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(reply["frame_id"], "frame_17")
             self.assertEqual(reply["captured_at_s"], 123.5)
             self.assertEqual(reply["mask"].shape, (4, 5))
+            self.assertTrue(reply["valid_mask"].all())
             send_message(sender, {"type": "shutdown"})
         finally:
             sender.close()
@@ -98,7 +99,7 @@ class WorkerArgTests(unittest.TestCase):
         args = worker_parse_args(["--socket", "/tmp/x.sock"])
         self.assertEqual(args.socket, "/tmp/x.sock")
         self.assertEqual(args.device, "cuda")
-        self.assertEqual(args.backend, "pytorch")
+        self.assertEqual(args.backend, "mapillary")
         self.assertEqual(args.input_scale, 1.0)
         self.assertIsNone(args.min_size_test)
 
@@ -324,13 +325,12 @@ class BuildGuardTests(unittest.TestCase):
         args = parse_args([
             "--route-id", "route",
             "--seg-online",
-            "--seg-device", "cpu",
             "--seg-vis-dir", "/tmp/opencode/seg_online_test_vis",
         ])
         guard = build_guard(args, load_config())
         self.assertIsNotNone(guard)
         self.assertIsInstance(guard.provider, CatSegWorkerProvider)
-        self.assertEqual(guard.provider.backend, "pytorch")
+        self.assertEqual(guard.provider.backend, "mapillary")
         self.assertIsNotNone(guard.visualizer)
         guard.close()
 
@@ -342,7 +342,7 @@ class BuildGuardTests(unittest.TestCase):
         config = load_config()
         guard = build_guard(args, config)
         self.assertIsNotNone(guard)
-        self.assertEqual(guard.provider.backend, "tensorrt")
+        self.assertEqual(guard.provider.backend, "mapillary")
         self.assertEqual(guard.provider._min_interval_s, 0.25)
         self.assertEqual(
             guard.provider.max_mask_age_s,

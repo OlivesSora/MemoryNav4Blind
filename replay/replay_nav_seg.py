@@ -43,8 +43,8 @@ from memory_nav.replay.replay_nav import (
 from memory_nav.segmentation.avoidance import SegmentationAvoidance, SegmentationConfig
 from memory_nav.segmentation.guard import SegmentationGuard
 from memory_nav.segmentation.online_provider import (
-    DEFAULT_CATSEG_DIR,
-    DEFAULT_WALKABLE_NAMES,
+    DEFAULT_ENGINE,
+    DEFAULT_MODEL_ID,
     DEFAULT_WORKER_PYTHON,
     CatSegWorkerProvider,
 )
@@ -83,28 +83,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--walkable-mask-dir", type=Path, help="Precomputed walkable mask directory")
     parser.add_argument("--simulate-frames", type=Path, help="Frame sequence for mask lock-step replay")
     parser.add_argument("--seg-cooldown", type=float, default=5.0)
-    parser.add_argument("--seg-online", action="store_true", help="Run live CAT-Seg in a worker subprocess")
+    parser.add_argument("--seg-online", action="store_true", help="Run live Mapillary TensorRT segmentation in a worker subprocess")
     parser.add_argument("--seg-radius-ratio", type=float, help="Online judgment semicircle radius ratio (overrides config)")
     parser.add_argument("--seg-worker-python", help="catseg conda python used to launch the worker")
     parser.add_argument("--seg-socket", help="Unix socket path for the worker")
-    parser.add_argument("--seg-catseg-dir", help="CAT-Seg project directory")
-    parser.add_argument("--seg-config", help="CAT-Seg config (default configs/vitb_384.yaml)")
-    parser.add_argument("--seg-weights", help="CAT-Seg weights (default model_base.pth)")
-    parser.add_argument("--seg-device", choices=("cuda", "cpu"), help="Worker inference device")
-    parser.add_argument(
-        "--seg-backend", choices=("pytorch", "tensorrt"), help="Online inference backend"
-    )
-    parser.add_argument("--seg-trt-clip-engine", help="TensorRT CLIP engine path")
-    parser.add_argument(
-        "--seg-trt-aggregator-engine", help="TensorRT aggregator engine path"
-    )
+    parser.add_argument("--seg-engine", help="Mapillary Mask2Former 224x224 TensorRT engine")
+    parser.add_argument("--seg-model-id", help="Local Hugging Face model config and processor")
+    # Legacy launcher arguments remain accepted; inference is now always
+    # Mapillary TensorRT and the old CAT-Seg model options have no effect.
+    parser.add_argument("--seg-backend", choices=("pytorch", "tensorrt", "mapillary"))
+    parser.add_argument("--seg-device", choices=("cuda", "cpu"))
+    parser.add_argument("--seg-catseg-dir")
+    parser.add_argument("--seg-config")
+    parser.add_argument("--seg-weights")
+    parser.add_argument("--seg-walkable-names")
+    parser.add_argument("--seg-input-scale", type=float)
+    parser.add_argument("--seg-min-size-test", type=int)
+    parser.add_argument("--seg-trt-clip-engine")
+    parser.add_argument("--seg-trt-aggregator-engine")
+    parser.add_argument("--seg-trt-warmup", type=int)
     parser.add_argument(
         "--seg-trt-python-path", help="Directory containing the tensorrt Python package"
     )
-    parser.add_argument("--seg-trt-warmup", type=int, help="TensorRT startup warmup runs")
-    parser.add_argument("--seg-walkable-names", help="Comma-separated walkable class names")
-    parser.add_argument("--seg-input-scale", type=float, help="Downscale before inference (0, 1]")
-    parser.add_argument("--seg-min-size-test", type=int, help="Override INPUT.MIN_SIZE_TEST")
+    parser.add_argument("--seg-warmup", type=int, help="TensorRT startup warmup runs")
     parser.add_argument("--seg-max-hz", type=float, help="Maximum worker inference rate")
     parser.add_argument("--seg-max-mask-age", type=float, help="Maximum usable mask age in seconds")
     parser.add_argument("--seg-vis-dir", type=Path, help="Directory for annotated frames")
@@ -115,39 +116,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _online_provider(args: argparse.Namespace, mapping: dict) -> CatSegWorkerProvider:
     online = dict(mapping.get("online", {}))
-    backend = args.seg_backend or online.get("backend") or "pytorch"
-    if args.seg_device == "cpu" and args.seg_backend is None:
-        # An explicit CPU request must remain usable even when the deployment
-        # configuration defaults to the CUDA-only TensorRT backend.
-        backend = "pytorch"
-    walkable = args.seg_walkable_names or online.get("walkable_names") or ",".join(DEFAULT_WALKABLE_NAMES)
-    if isinstance(walkable, (list, tuple)):
-        walkable = ",".join(str(name) for name in walkable)
     return CatSegWorkerProvider(
         worker_python=args.seg_worker_python or online.get("worker_python") or DEFAULT_WORKER_PYTHON,
         socket_path=args.seg_socket or online.get("socket_path"),
-        catseg_dir=args.seg_catseg_dir or mapping.get("catseg_project_dir") or DEFAULT_CATSEG_DIR,
-        config=args.seg_config or mapping.get("catseg_config") or "configs/vitb_384.yaml",
-        weights=args.seg_weights or mapping.get("catseg_weights") or "model_base.pth",
-        device=args.seg_device or online.get("device") or mapping.get("catseg_device") or "cuda",
-        backend=backend,
-        trt_clip_engine=args.seg_trt_clip_engine or online.get("trt_clip_engine"),
-        trt_aggregator_engine=(
-            args.seg_trt_aggregator_engine or online.get("trt_aggregator_engine")
-        ),
+        engine=args.seg_engine or online.get("engine") or DEFAULT_ENGINE,
+        model_id=args.seg_model_id or online.get("model_id") or DEFAULT_MODEL_ID,
         trt_python_path=(
             args.seg_trt_python_path
             or online.get("trt_python_path")
             or "/usr/lib/python3.10/dist-packages"
         ),
-        trt_warmup=(
-            args.seg_trt_warmup
-            if args.seg_trt_warmup is not None
-            else int(online.get("trt_warmup", 1))
-        ),
-        walkable_names=[name.strip() for name in str(walkable).split(",") if name.strip()],
-        input_scale=args.seg_input_scale if args.seg_input_scale is not None else float(online.get("input_scale", 0.5)),
-        min_size_test=args.seg_min_size_test if args.seg_min_size_test is not None else online.get("min_size_test"),
+        trt_warmup=args.seg_warmup if args.seg_warmup is not None else int(online.get("warmup", 1)),
         max_hz=args.seg_max_hz if args.seg_max_hz is not None else float(online.get("max_hz", 4.0)),
         max_mask_age_s=(
             args.seg_max_mask_age
@@ -155,7 +134,7 @@ def _online_provider(args: argparse.Namespace, mapping: dict) -> CatSegWorkerPro
             else float(online.get("max_mask_age_s", 0.4))
         ),
         min_free_mb=int(
-            online.get("min_free_mb", 512 if backend == "tensorrt" else 3000)
+            online.get("min_free_mb", 512)
         ),
     )
 
@@ -225,9 +204,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 start()
                 LOGGER.info(
-                    "CAT-Seg worker startup requested: python=%s catseg_dir=%s socket=%s",
+                    "Mapillary worker startup requested: python=%s engine=%s socket=%s",
                     getattr(guard.provider, "worker_python", "?"),
-                    getattr(guard.provider, "catseg_dir", "?"),
+                    getattr(guard.provider, "engine", "?"),
                     getattr(guard.provider, "socket_path", "?"),
                 )
             except Exception as exc:

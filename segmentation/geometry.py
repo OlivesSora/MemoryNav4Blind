@@ -147,6 +147,7 @@ class SemicircleMapper:
         self,
         mask: np.ndarray,
         hours: Iterable[int] = FORWARD_HOURS,
+        valid_mask: np.ndarray | None = None,
     ) -> dict[int, HourClearance]:
         """Clearance metrics for each clock hour's sector.
 
@@ -156,6 +157,9 @@ class SemicircleMapper:
         """
         walkable = np.asarray(mask).astype(bool)
         height, width = self._shape(walkable)
+        valid = np.ones((height, width), dtype=bool) if valid_mask is None else np.asarray(valid_mask).astype(bool)
+        if valid.shape != walkable.shape:
+            raise ValueError("valid mask and walkable mask must have the same shape")
         cx, cy = self.origin(walkable)
         outer_radius = self.radius(walkable)
         clearances: dict[int, HourClearance] = {}
@@ -163,7 +167,7 @@ class SemicircleMapper:
             normalized = normalize_clock(hour)
             sector = np.zeros((height, width), dtype=np.uint8)
             cv2.fillPoly(sector, [self.sector_polygon(walkable, normalized)], 1)
-            wedge = sector.astype(bool)
+            wedge = sector.astype(bool) & valid
             wedge_pixels = int(np.count_nonzero(wedge))
             obstacles = np.logical_and(wedge, ~walkable)
             obstacle_pixels = int(np.count_nonzero(obstacles))

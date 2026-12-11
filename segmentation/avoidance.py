@@ -100,9 +100,10 @@ class SegmentationAvoidance:
         self,
         command_clock: int | str,
         walkable_mask: np.ndarray,
+        valid_mask: np.ndarray | None = None,
     ) -> SegmentationResult:
         forward = self.forward_hours
-        clearances = self.mapper.hour_clearance(walkable_mask, forward)
+        clearances = self.mapper.hour_clearance(walkable_mask, forward, valid_mask)
         clear_distances = {
             hour: clearances[hour].clear_distance for hour in forward
         }

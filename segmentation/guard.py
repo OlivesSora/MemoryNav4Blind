@@ -51,7 +51,7 @@ class SegmentationGuard:
         self, frame_id: str, frame: Optional[np.ndarray],
         captured_at_s: Optional[float] = None,
         require_same_frame: bool = False,
-    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
         """Return a mask with the exact source frame used to infer it."""
         get_observation = getattr(self.provider, "get_observation", None)
         if get_observation is not None:
@@ -60,16 +60,18 @@ class SegmentationGuard:
                 if captured_at_s is not None else get_observation(frame_id, frame)
             )
             if observation is None:
-                return None, None
+                return None, None, None
             if require_same_frame and str(observation.frame_id) != str(frame_id):
-                return None, None
+                return None, None, None
             return (
                 np.asarray(observation.mask).astype(bool),
                 observation.frame,
+                None if getattr(observation, "valid_mask", None) is None
+                else np.asarray(observation.valid_mask).astype(bool),
             )
         if require_same_frame:
-            return None, None
-        return self.provider.get_mask(frame_id, frame), frame
+            return None, None, None
+        return self.provider.get_mask(frame_id, frame), frame, None
 
     def _text_for(self, result: SegmentationResult, command_text: str) -> str:
         if result.consistent or result.out_of_scope:
@@ -88,12 +90,12 @@ class SegmentationGuard:
         captured_at_s: Optional[float] = None,
         require_same_frame: bool = False,
     ) -> Optional[SegmentationDecision]:
-        mask, source_frame = self._get_mask_and_frame(
+        mask, source_frame, valid_mask = self._get_mask_and_frame(
             frame_id, frame, captured_at_s, require_same_frame
         )
         if mask is None:
             return None
-        result = self.avoidance.evaluate(command_clock, mask)
+        result = self.avoidance.evaluate(command_clock, mask, valid_mask=valid_mask)
         if self.visualizer is not None and source_frame is not None:
             try:
                 self.visualizer(source_frame, result, self.avoidance.mapper, mask)
@@ -148,7 +150,7 @@ class SegmentationGuard:
         and masks are produced/visualized, but no clock direction is evaluated
         and no voice prompt is emitted.
         """
-        mask, source_frame = self._get_mask_and_frame(frame_id, frame, captured_at_s)
+        mask, source_frame, _valid_mask = self._get_mask_and_frame(frame_id, frame, captured_at_s)
         if mask is None:
             return {"status": "starting", "mask_ready": False}
         if self.visualizer is not None and source_frame is not None:

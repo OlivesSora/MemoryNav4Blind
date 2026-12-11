@@ -1,6 +1,6 @@
-"""Online CAT-Seg mask provider backed by a persistent worker subprocess.
+"""Online Mapillary mask provider backed by a persistent worker subprocess.
 
-The provider owns a ``catseg``-environment worker process (detectron2) and
+The provider owns a TensorRT worker process and
 talks to it over a Unix domain socket. Inference runs on a background thread
 with a single-slot frame buffer: the newest frame replaces any queued frame.
 Every result retains its source frame id, capture timestamp and pixels, and
@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -28,8 +28,8 @@ from memory_nav.segmentation.protocol import recv_message, send_message
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_WORKER_PYTHON = os.path.expanduser("~/anaconda3/envs/catseg/bin/python")
-DEFAULT_CATSEG_DIR = "/home/wheeltec/projects/blind-nav-server/CAT-Seg"
-DEFAULT_WALKABLE_NAMES = ("pavement", "road", "stairs")
+DEFAULT_ENGINE = "/home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_224_fp16.engine"
+DEFAULT_MODEL_ID = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
 DEFAULT_TRT_PYTHON_PATH = "/usr/lib/python3.10/dist-packages"
 
 
@@ -43,6 +43,7 @@ class MaskObservation:
     frame: np.ndarray
     mask: np.ndarray
     inference_s: float
+    valid_mask: np.ndarray | None = None
 
     def age_s(self, now_s: float | None = None) -> float:
         now = time.monotonic() if now_s is None else now_s
@@ -72,54 +73,34 @@ class CatSegWorkerProvider:
         self,
         worker_python: str = DEFAULT_WORKER_PYTHON,
         socket_path: str | Path | None = None,
-        catseg_dir: str | Path = DEFAULT_CATSEG_DIR,
-        config: str = "configs/vitb_384.yaml",
-        weights: str = "model_base.pth",
         device: str = "cuda",
-        backend: str = "pytorch",
-        trt_clip_engine: str | Path | None = None,
-        trt_aggregator_engine: str | Path | None = None,
+        backend: str = "mapillary",
+        engine: str | Path = DEFAULT_ENGINE,
+        model_id: str = DEFAULT_MODEL_ID,
         trt_python_path: str = DEFAULT_TRT_PYTHON_PATH,
         trt_warmup: int = 1,
-        walkable_names: Sequence[str] = DEFAULT_WALKABLE_NAMES,
-        input_scale: float = 0.5,
-        min_size_test: int | None = None,
         max_hz: float = 4.0,
         max_mask_age_s: float = 0.4,
         connect_timeout_s: float = 60.0,
-        min_free_mb: int = 3000,
+        min_free_mb: int = 512,
     ):
-        if not 0.0 < input_scale <= 1.0:
-            raise ValueError("input_scale must be in (0, 1]")
         if max_hz <= 0:
             raise ValueError("max_hz must be positive")
         if max_mask_age_s <= 0:
             raise ValueError("max_mask_age_s must be positive")
-        if backend not in {"pytorch", "tensorrt"}:
-            raise ValueError("backend must be 'pytorch' or 'tensorrt'")
-        if backend == "tensorrt" and device != "cuda":
-            raise ValueError("TensorRT backend requires device='cuda'")
+        if backend != "mapillary":
+            raise ValueError("backend must be 'mapillary'")
+        if device != "cuda":
+            raise ValueError("Mapillary TensorRT backend requires device='cuda'")
         if trt_warmup < 0:
             raise ValueError("trt_warmup must be non-negative")
         self.worker_python = str(Path(worker_python).expanduser())
-        self.catseg_dir = Path(catseg_dir).expanduser()
-        self.config = config
-        self.weights = weights
         self.device = device
         self.backend = backend
-        export_dir = self.catseg_dir / "export" / "catseg_stages"
-        self.trt_clip_engine = Path(
-            trt_clip_engine or export_dir / "catseg_clip_stage_fp16.engine"
-        ).expanduser()
-        self.trt_aggregator_engine = Path(
-            trt_aggregator_engine
-            or export_dir / "catseg_aggregator_stage_fp16.engine"
-        ).expanduser()
+        self.engine = Path(engine).expanduser()
+        self.model_id = model_id
         self.trt_python_path = trt_python_path
         self.trt_warmup = int(trt_warmup)
-        self.walkable_names = tuple(walkable_names)
-        self.input_scale = float(input_scale)
-        self.min_size_test = min_size_test
         self.socket_path = (
             Path(socket_path).expanduser()
             if socket_path
@@ -158,7 +139,7 @@ class CatSegWorkerProvider:
         self._thread.start()
 
     def _log_memory_preflight(self) -> None:
-        """Report free memory before loading CAT-Seg (Jetson shares RAM/GPU).
+        """Report free memory before loading Mapillary (Jetson shares RAM/GPU).
 
         The worker loads the model on the unified GPU memory, so a low
         ``MemAvailable`` (or exhausted CMA) makes ``build_predictor`` fail with
@@ -177,7 +158,7 @@ class CatSegWorkerProvider:
         available_mb = self._meminfo_mb(info.get("MemAvailable"))
         cma_free_mb = self._meminfo_mb(info.get("CmaFree"))
         LOGGER.info(
-            "CAT-Seg %s preflight: MemAvailable=%sMB CmaFree=%sMB "
+            "Mapillary %s preflight: MemAvailable=%sMB CmaFree=%sMB "
             "(need >= %sMB for CUDA model load)",
             self.backend,
             "?" if available_mb is None else available_mb,
@@ -186,8 +167,8 @@ class CatSegWorkerProvider:
         )
         if available_mb is not None and available_mb < self._min_free_mb:
             LOGGER.warning(
-                "low free memory (%sMB < %sMB); CAT-Seg may fail to load on CUDA. "
-                "Free memory (e.g. stop llama-server) or use --seg-device cpu. "
+                "low free memory (%sMB < %sMB); Mapillary engine may fail to load. "
+                "Free memory before starting the worker. "
                 "Worker stderr: %s",
                 available_mb,
                 self._min_free_mb,
@@ -215,37 +196,16 @@ class CatSegWorkerProvider:
             "memory_nav.segmentation.catseg_worker",
             "--socket",
             str(self.socket_path),
-            "--backend",
-            self.backend,
-            "--catseg-dir",
-            str(self.catseg_dir),
-            "--config",
-            self.config,
-            "--weights",
-            self.weights,
-            "--device",
-            self.device,
-            "--walkable-names",
-            ",".join(self.walkable_names),
-            "--input-scale",
-            str(self.input_scale),
+            "--engine",
+            str(self.engine),
+            "--model-id",
+            self.model_id,
         ]
-        if self.backend == "tensorrt":
-            command.extend(
-                [
-                    "--trt-clip-engine",
-                    str(self.trt_clip_engine),
-                    "--trt-aggregator-engine",
-                    str(self.trt_aggregator_engine),
-                    "--trt-python-path",
-                    self.trt_python_path,
-                    "--trt-warmup",
-                    str(self.trt_warmup),
-                ]
-            )
-        if self.min_size_test is not None:
-            command.extend(["--min-size-test", str(int(self.min_size_test))])
-        LOGGER.info("starting CAT-Seg worker: %s", " ".join(command))
+        command.extend([
+            "--trt-python-path", self.trt_python_path,
+            "--warmup", str(self.trt_warmup),
+        ])
+        LOGGER.info("starting Mapillary worker: %s", " ".join(command))
         try:
             self._worker_log_path.parent.mkdir(parents=True, exist_ok=True)
             self._worker_log_stream = open(
@@ -253,7 +213,7 @@ class CatSegWorkerProvider:
             )
         except OSError as exc:
             LOGGER.warning(
-                "could not open CAT-Seg worker log %s: %s", self._worker_log_path, exc
+                "could not open Mapillary worker log %s: %s", self._worker_log_path, exc
             )
             self._worker_log_stream = None
         # Keep stdout (worker "ready on ..." line) on the console; capture the
@@ -265,7 +225,7 @@ class CatSegWorkerProvider:
         while not self._stop.is_set() and time.monotonic() < deadline:
             if self._process is not None and self._process.poll() is not None:
                 raise RuntimeError(
-                    f"CAT-Seg worker exited with code {self._process.returncode}"
+                    f"Mapillary worker exited with code {self._process.returncode}"
                 )
             if self.socket_path.exists():
                 connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -275,14 +235,14 @@ class CatSegWorkerProvider:
                 except OSError:
                     connection.close()
             time.sleep(0.2)
-        raise TimeoutError("timed out waiting for CAT-Seg worker socket")
+        raise TimeoutError("timed out waiting for Mapillary worker socket")
 
     def _run(self) -> None:
         connection = None
         try:
             connection = self._connect()
             self._connected = True
-            LOGGER.info("connected to CAT-Seg worker at %s", self.socket_path)
+            LOGGER.info("connected to Mapillary worker at %s", self.socket_path)
             while not self._stop.is_set():
                 if not self._pending_event.wait(timeout=0.2):
                     continue
@@ -308,12 +268,12 @@ class CatSegWorkerProvider:
                 )
                 reply = recv_message(connection)
                 if reply is None:
-                    raise ConnectionError("CAT-Seg worker closed the connection")
+                    raise ConnectionError("Mapillary worker closed the connection")
                 if reply.get("type") != "mask":
-                    raise RuntimeError(f"CAT-Seg worker error: {reply.get('error')}")
+                    raise RuntimeError(f"Mapillary worker error: {reply.get('error')}")
                 if str(reply.get("frame_id")) != pending.frame_id:
                     raise RuntimeError(
-                        "CAT-Seg worker returned a mismatched frame: "
+                    "Mapillary worker returned a mismatched frame: "
                         f"expected {pending.frame_id}, received {reply.get('frame_id')}"
                     )
                 completed_at_s = time.monotonic()
@@ -324,6 +284,10 @@ class CatSegWorkerProvider:
                     frame=pending.source_frame,
                     mask=np.asarray(reply["mask"]),
                     inference_s=float(reply.get("elapsed_s", 0.0)),
+                    valid_mask=(
+                        None if reply.get("valid_mask") is None
+                        else np.asarray(reply["valid_mask"]).astype(bool)
+                    ),
                 )
                 with self._lock:
                     self._latest_observation = observation
@@ -334,7 +298,7 @@ class CatSegWorkerProvider:
                 self._errors += 1
                 self._last_error = str(exc)
                 LOGGER.warning(
-                    "CAT-Seg worker thread stopped: %s (see %s)",
+                    "Mapillary worker thread stopped: %s (see %s)",
                     exc,
                     self._worker_log_path,
                 )
@@ -420,6 +384,10 @@ class CatSegWorkerProvider:
             frame=observation.frame,
             mask=result,
             inference_s=observation.inference_s,
+            valid_mask=(
+                None if observation.valid_mask is None
+                else np.asarray(observation.valid_mask).astype(bool)
+            ),
         )
 
     def diagnostics(self) -> dict:

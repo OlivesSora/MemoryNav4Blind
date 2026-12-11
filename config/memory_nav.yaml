@@ -61,30 +61,23 @@ segmentation:
   messages:
     no_walkable: "前方未检测到可通行区域，请停止前进"
     no_walkable_rotate: "无可行区域，请旋转一下"
-  catseg_project_dir: /home/wheeltec/projects/blind-nav-server/CAT-Seg
-  catseg_config: configs/vitb_384.yaml
-  catseg_weights: model_base.pth
-  catseg_device: cuda
-  # Online mode (memory_nav/scripts/follow_reference_trajectory_seg.sh): a
-  # persistent CAT-Seg worker in the catseg conda env is started automatically
-  # and queried over a Unix socket. Inference is throttled and the navigation
+  # Online mode starts a persistent Mapillary Mask2Former TensorRT worker and
+  # queries it over a Unix socket. Its 224x224 input uses a bottom-centered
+  # source crop at 224/384 scale, then resizes the crop to engine dimensions.
+  # Inference is throttled and the navigation
   # loop only uses recent masks paired with their exact source frame.
   online:
-    worker_python: /home/wheeltec/anaconda3/envs/catseg_seg/bin/python
+    worker_python: /home/wheeltec/anaconda3/envs/catseg/bin/python
     socket_path: null
-    # TensorRT FP16 avoids the PyTorch/NvMap allocator failure on Jetson r36.4.7.
-    backend: tensorrt
+    backend: mapillary
     device: cuda
-    trt_clip_engine: /home/wheeltec/projects/blind-nav-server/CAT-Seg/export/catseg_stages/catseg_clip_stage_fp16.engine
-    trt_aggregator_engine: /home/wheeltec/projects/blind-nav-server/CAT-Seg/export/catseg_stages/catseg_aggregator_stage_fp16.engine
+    engine: /home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_224_fp16.engine
+    model_id: facebook/mask2former-swin-large-mapillary-vistas-semantic
     trt_python_path: /usr/lib/python3.10/dist-packages
-    trt_warmup: 1
-    input_scale: 0.5
-    min_size_test: 384
+    warmup: 1
     max_hz: 4.0
     # Reject masks more than 800 ms after the frame reached the host.
     max_mask_age_s: 0.8
-    walkable_names: pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood
     vis_dir: memory_nav/analysis/test_1125/seg_online
     vis_interval_s: 0.25
     # Optional online-only judgment radius override; null keeps radius_ratio.

@@ -97,6 +97,13 @@ class AvoidanceTests(unittest.TestCase):
         self.assertFalse(result.fallback_used)
         self.assertEqual(result.warning, "no_walkable")
 
+    def test_unobserved_pixels_do_not_count_as_obstacles(self):
+        mask = left_half_mask()
+        valid = left_half_mask()
+        result = self.avoidance.evaluate(12, mask, valid_mask=valid)
+        self.assertIn(12, result.walkable_hours)
+        self.assertEqual(result.obstacle_pixels[12], 0)
+
 
 class GuardTests(unittest.TestCase):
     class StaticProvider:

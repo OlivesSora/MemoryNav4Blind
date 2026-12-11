@@ -1,24 +1,23 @@
-"""Persistent CAT-Seg walkable-mask service for online navigation.
+"""Persistent Mapillary walkable-mask service for online navigation.
 
-Run this module with the ``catseg`` conda environment (detectron2).  It
-loads the CAT-Seg predictor once and serves binary BGR frames over a Unix
-domain socket, returning a walkable mask (255 = walkable).  The online
+Run this module in an environment with Transformers and TensorRT available.
+It loads the Mapillary Mask2Former 224x224 engine once and serves BGR frames
+over a Unix domain socket, returning a full-frame walkable mask. The online
 provider owns the process and communicates with it via
 :mod:`memory_nav.segmentation.protocol`.
 
 Example::
 
     ~/anaconda3/envs/catseg/bin/python -m memory_nav.segmentation.catseg_worker \
-        --socket /tmp/memory_nav_catseg.sock --device cuda --input-scale 0.5
+        --socket /tmp/memory_nav_mapillary.sock
 
-For Jetson deployments, ``--backend tensorrt`` uses the exported FP16 engines
-and avoids importing PyTorch or Detectron2 in the worker.
+Inference crops the bottom-centered 224/384 portion of each source frame and
+resizes it to the fixed engine input. Pixels outside the crop are non-walkable.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import signal
 import socket
 import time
@@ -27,28 +26,18 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-DEFAULT_CATSEG_DIR = os.getenv(
-    "CATSEG_DIR", "/home/wheeltec/projects/blind-nav-server/CAT-Seg"
-)
-DEFAULT_WALKABLE_NAMES = "pavement,road,stairs"
-DEFAULT_TRT_EXPORT_DIR = Path(DEFAULT_CATSEG_DIR) / "export" / "catseg_stages"
-DEFAULT_TRT_CLIP_ENGINE = DEFAULT_TRT_EXPORT_DIR / "catseg_clip_stage_fp16.engine"
-DEFAULT_TRT_AGGREGATOR_ENGINE = (
-    DEFAULT_TRT_EXPORT_DIR / "catseg_aggregator_stage_fp16.engine"
+DEFAULT_ENGINE = Path(
+    "/home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_224_fp16.engine"
 )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", required=True, help="Unix domain socket path")
+    parser.add_argument("--engine", type=Path, default=DEFAULT_ENGINE)
     parser.add_argument(
-        "--backend", default="pytorch", choices=("pytorch", "tensorrt")
+        "--model-id", default="facebook/mask2former-swin-large-mapillary-vistas-semantic"
     )
-    parser.add_argument("--catseg-dir", type=Path, default=Path(DEFAULT_CATSEG_DIR))
-    parser.add_argument("--config", default="configs/vitb_384.yaml")
-    parser.add_argument("--weights", default="model_base.pth")
-    parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
-    parser.add_argument("--walkable-names", default=DEFAULT_WALKABLE_NAMES)
     parser.add_argument(
         "--input-scale",
         type=float,
@@ -56,28 +45,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Downscale frames before inference (0 < scale <= 1)",
     )
     parser.add_argument(
-        "--min-size-test",
-        type=int,
-        default=None,
-        help="Override INPUT.MIN_SIZE_TEST to reduce GPU memory",
-    )
-    parser.add_argument(
-        "--trt-clip-engine", type=Path, default=DEFAULT_TRT_CLIP_ENGINE
-    )
-    parser.add_argument(
-        "--trt-aggregator-engine",
-        type=Path,
-        default=DEFAULT_TRT_AGGREGATOR_ENGINE,
-    )
-    parser.add_argument(
         "--trt-python-path", default="/usr/lib/python3.10/dist-packages"
     )
-    parser.add_argument("--trt-warmup", type=int, default=1)
+    parser.add_argument("--warmup", type=int, default=1)
+    # Keep the former worker CLI parseable for existing launch scripts.
+    parser.add_argument("--backend", choices=("pytorch", "tensorrt", "mapillary"), default="mapillary")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--min-size-test", type=int, default=None)
+    parser.add_argument("--trt-warmup", type=int, default=None)
+    parser.add_argument("--catseg-dir")
+    parser.add_argument("--config")
+    parser.add_argument("--weights")
+    parser.add_argument("--walkable-names")
+    parser.add_argument("--trt-clip-engine")
+    parser.add_argument("--trt-aggregator-engine")
     return parser.parse_args(argv)
 
 
 def _serve_connection(
-    connection, infer_mask, default_scale: float, allow_input_scale: bool = True
+    connection, infer_mask, default_scale: float, allow_input_scale: bool = True,
+    valid_mask_fn=None,
 ) -> None:
     from memory_nav.segmentation.protocol import recv_message, send_message
 
@@ -107,6 +94,11 @@ def _serve_connection(
                     image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
                 )
             mask = infer_mask(processed)
+            valid_mask = (
+                valid_mask_fn(image.shape)
+                if valid_mask_fn is not None
+                else np.ones(image.shape[:2], dtype=bool)
+            )
             if mask.shape[:2] != image.shape[:2]:
                 mask = cv2.resize(
                     mask.astype(np.uint8),
@@ -120,6 +112,7 @@ def _serve_connection(
                     "frame_id": frame_id,
                     "captured_at_s": captured_at_s,
                     "mask": mask.astype(np.uint8) * 255,
+                    "valid_mask": valid_mask.astype(np.uint8) * 255,
                     "elapsed_s": time.perf_counter() - started,
                     "scale": scale,
                 },
@@ -130,59 +123,28 @@ def _serve_connection(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    args.catseg_dir = args.catseg_dir.expanduser().resolve()
     socket_path = Path(args.socket).expanduser()
     if socket_path.exists():
         socket_path.unlink()
 
-    walkable_names = tuple(
-        name.strip() for name in args.walkable_names.split(",") if name.strip()
+    from memory_nav.segmentation.mapillary_trt import MapillaryTensorRTPredictor
+
+    predictor = MapillaryTensorRTPredictor(
+        engine_path=args.engine,
+        model_id=args.model_id,
+        tensorrt_python_path=args.trt_python_path,
+        warmup=args.warmup,
     )
-    close_predictor = None
-    if args.backend == "tensorrt":
-        if args.device != "cuda":
-            raise ValueError("TensorRT backend requires --device cuda")
-        from memory_nav.segmentation.catseg_trt import CatSegTensorRTPredictor
-
-        predictor = CatSegTensorRTPredictor(
-            clip_engine=args.trt_clip_engine,
-            aggregator_engine=args.trt_aggregator_engine,
-            labels_path=args.catseg_dir / "datasets" / "coco.json",
-            walkable_names=walkable_names,
-            tensorrt_python_path=args.trt_python_path,
-            warmup=args.trt_warmup,
-        )
-        walkable_ids = predictor.walkable_ids
-        infer_mask = predictor.predict
-        close_predictor = predictor.close
-        allow_input_scale = False
-    else:
-        from memory_nav.segmentation.precompute_masks import (
-            build_predictor,
-            extract_mask,
-            load_walkable_ids,
-        )
-
-        walkable_ids = load_walkable_ids(args.catseg_dir, walkable_names)
-        os.chdir(args.catseg_dir)
-        extra_options = None
-        if args.min_size_test is not None:
-            extra_options = ["INPUT.MIN_SIZE_TEST", int(args.min_size_test)]
-        predictor = build_predictor(
-            args.catseg_dir, args.config, args.weights, args.device, extra_options
-        )
-
-        def infer_mask(image):
-            return extract_mask(image, predictor, walkable_ids)
-
-        allow_input_scale = True
+    infer_mask = predictor.predict
+    valid_mask_fn = predictor.valid_mask
+    close_predictor = predictor.close
+    allow_input_scale = False
 
     print(
-        f"[catseg-worker] backend={args.backend} "
-        f"walkable_ids={dict(zip(walkable_names, walkable_ids))}",
+        f"[mapillary-worker] input=224x224 walkable_ids={predictor.walkable_ids}",
         flush=True,
     )
-    print(f"[catseg-worker] ready on {socket_path}", flush=True)
+    print(f"[mapillary-worker] ready on {socket_path}", flush=True)
 
     stop = {"flag": False}
 
@@ -210,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                     infer_mask,
                     args.input_scale,
                     allow_input_scale=allow_input_scale,
+                    valid_mask_fn=valid_mask_fn,
                 )
     finally:
         server.close()
