@@ -72,7 +72,11 @@ segmentation:
     backend: mapillary
     device: cuda
     engine: /home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_224_fp16.engine
+    fallback_engine: /home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_384_fp16.engine
     model_id: facebook/mask2former-swin-large-mapillary-vistas-semantic
+    # Mean posterior probability mass assigned to walkable classes over the crop.
+    # Below this threshold, rerun the original frame at 384x384.
+    confidence_threshold: 0.293
     trt_python_path: /usr/lib/python3.10/dist-packages
     warmup: 1
     max_hz: 4.0

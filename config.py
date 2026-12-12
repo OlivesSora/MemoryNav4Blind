@@ -127,6 +127,9 @@ def _validate_segmentation(config: Mapping[str, Any]) -> None:
     trt_warmup = online.get("warmup", online.get("trt_warmup", 1))
     if not isinstance(trt_warmup, int) or trt_warmup < 0:
         raise ConfigError("segmentation.online.warmup must be a non-negative integer")
+    confidence_threshold = online.get("confidence_threshold", 0.293)
+    if not isinstance(confidence_threshold, (int, float)) or not 0.0 <= confidence_threshold <= 1.0:
+        raise ConfigError("segmentation.online.confidence_threshold must be in [0, 1]")
     scale = online.get("input_scale", 0.5)
     if not isinstance(scale, (int, float)) or not 0.0 < scale <= 1.0:
         raise ConfigError("segmentation.online.input_scale must be in (0, 1]")

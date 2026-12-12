@@ -29,12 +29,17 @@ import numpy as np
 DEFAULT_ENGINE = Path(
     "/home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_224_fp16.engine"
 )
+DEFAULT_FALLBACK_ENGINE = Path(
+    "/home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_384_fp16.engine"
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", required=True, help="Unix domain socket path")
     parser.add_argument("--engine", type=Path, default=DEFAULT_ENGINE)
+    parser.add_argument("--fallback-engine", type=Path, default=DEFAULT_FALLBACK_ENGINE)
+    parser.add_argument("--confidence-threshold", type=float, default=0.293)
     parser.add_argument(
         "--model-id", default="facebook/mask2former-swin-large-mapillary-vistas-semantic"
     )
@@ -113,6 +118,8 @@ def _serve_connection(
                     "captured_at_s": captured_at_s,
                     "mask": mask.astype(np.uint8) * 255,
                     "valid_mask": valid_mask.astype(np.uint8) * 255,
+                    "confidence": getattr(getattr(infer_mask, "__self__", None), "last_confidence", None),
+                    "fallback_used": getattr(getattr(infer_mask, "__self__", None), "last_fallback_used", False),
                     "elapsed_s": time.perf_counter() - started,
                     "scale": scale,
                 },
@@ -131,9 +138,11 @@ def main(argv: list[str] | None = None) -> int:
 
     predictor = MapillaryTensorRTPredictor(
         engine_path=args.engine,
+        fallback_engine_path=args.fallback_engine,
         model_id=args.model_id,
         tensorrt_python_path=args.trt_python_path,
         warmup=args.warmup,
+        confidence_threshold=args.confidence_threshold,
     )
     infer_mask = predictor.predict
     valid_mask_fn = predictor.valid_mask
@@ -141,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     allow_input_scale = False
 
     print(
-        f"[mapillary-worker] input=224x224 walkable_ids={predictor.walkable_ids}",
+        f"[mapillary-worker] input=224x224 fallback=384x384 confidence_threshold={predictor.confidence_threshold:.3f} walkable_ids={predictor.walkable_ids}",
         flush=True,
     )
     print(f"[mapillary-worker] ready on {socket_path}", flush=True)

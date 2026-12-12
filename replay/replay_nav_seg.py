@@ -44,6 +44,8 @@ from memory_nav.segmentation.avoidance import SegmentationAvoidance, Segmentatio
 from memory_nav.segmentation.guard import SegmentationGuard
 from memory_nav.segmentation.online_provider import (
     DEFAULT_ENGINE,
+    DEFAULT_FALLBACK_ENGINE,
+    DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_MODEL_ID,
     DEFAULT_WORKER_PYTHON,
     CatSegWorkerProvider,
@@ -88,6 +90,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seg-worker-python", help="catseg conda python used to launch the worker")
     parser.add_argument("--seg-socket", help="Unix socket path for the worker")
     parser.add_argument("--seg-engine", help="Mapillary Mask2Former 224x224 TensorRT engine")
+    parser.add_argument("--seg-fallback-engine", help="Mapillary Mask2Former 384x384 full-image fallback engine")
+    parser.add_argument("--seg-confidence-threshold", type=float, help="Fallback threshold for mean walkable-class posterior mass")
     parser.add_argument("--seg-model-id", help="Local Hugging Face model config and processor")
     # Legacy launcher arguments remain accepted; inference is now always
     # Mapillary TensorRT and the old CAT-Seg model options have no effect.
@@ -120,7 +124,13 @@ def _online_provider(args: argparse.Namespace, mapping: dict) -> CatSegWorkerPro
         worker_python=args.seg_worker_python or online.get("worker_python") or DEFAULT_WORKER_PYTHON,
         socket_path=args.seg_socket or online.get("socket_path"),
         engine=args.seg_engine or online.get("engine") or DEFAULT_ENGINE,
+        fallback_engine=args.seg_fallback_engine or online.get("fallback_engine") or DEFAULT_FALLBACK_ENGINE,
         model_id=args.seg_model_id or online.get("model_id") or DEFAULT_MODEL_ID,
+        confidence_threshold=(
+            args.seg_confidence_threshold
+            if args.seg_confidence_threshold is not None
+            else float(online.get("confidence_threshold", DEFAULT_CONFIDENCE_THRESHOLD))
+        ),
         trt_python_path=(
             args.seg_trt_python_path
             or online.get("trt_python_path")

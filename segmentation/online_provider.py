@@ -29,7 +29,9 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_WORKER_PYTHON = os.path.expanduser("~/anaconda3/envs/catseg/bin/python")
 DEFAULT_ENGINE = "/home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_224_fp16.engine"
+DEFAULT_FALLBACK_ENGINE = "/home/wheeltec/projects/xzd/vistas_tensorrt/vistas_mask2former_384_fp16.engine"
 DEFAULT_MODEL_ID = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
+DEFAULT_CONFIDENCE_THRESHOLD = 0.293
 DEFAULT_TRT_PYTHON_PATH = "/usr/lib/python3.10/dist-packages"
 
 
@@ -44,6 +46,8 @@ class MaskObservation:
     mask: np.ndarray
     inference_s: float
     valid_mask: np.ndarray | None = None
+    confidence: float | None = None
+    fallback_used: bool = False
 
     def age_s(self, now_s: float | None = None) -> float:
         now = time.monotonic() if now_s is None else now_s
@@ -76,7 +80,9 @@ class CatSegWorkerProvider:
         device: str = "cuda",
         backend: str = "mapillary",
         engine: str | Path = DEFAULT_ENGINE,
+        fallback_engine: str | Path = DEFAULT_FALLBACK_ENGINE,
         model_id: str = DEFAULT_MODEL_ID,
+        confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
         trt_python_path: str = DEFAULT_TRT_PYTHON_PATH,
         trt_warmup: int = 1,
         max_hz: float = 4.0,
@@ -92,13 +98,17 @@ class CatSegWorkerProvider:
             raise ValueError("backend must be 'mapillary'")
         if device != "cuda":
             raise ValueError("Mapillary TensorRT backend requires device='cuda'")
+        if not 0.0 <= confidence_threshold <= 1.0:
+            raise ValueError("confidence_threshold must be in [0, 1]")
         if trt_warmup < 0:
             raise ValueError("trt_warmup must be non-negative")
         self.worker_python = str(Path(worker_python).expanduser())
         self.device = device
         self.backend = backend
         self.engine = Path(engine).expanduser()
+        self.fallback_engine = Path(fallback_engine).expanduser()
         self.model_id = model_id
+        self.confidence_threshold = float(confidence_threshold)
         self.trt_python_path = trt_python_path
         self.trt_warmup = int(trt_warmup)
         self.socket_path = (
@@ -198,6 +208,10 @@ class CatSegWorkerProvider:
             str(self.socket_path),
             "--engine",
             str(self.engine),
+            "--fallback-engine",
+            str(self.fallback_engine),
+            "--confidence-threshold",
+            str(self.confidence_threshold),
             "--model-id",
             self.model_id,
         ]
@@ -288,6 +302,11 @@ class CatSegWorkerProvider:
                         None if reply.get("valid_mask") is None
                         else np.asarray(reply["valid_mask"]).astype(bool)
                     ),
+                    confidence=(
+                        None if reply.get("confidence") is None
+                        else float(reply["confidence"])
+                    ),
+                    fallback_used=bool(reply.get("fallback_used", False)),
                 )
                 with self._lock:
                     self._latest_observation = observation
@@ -388,6 +407,8 @@ class CatSegWorkerProvider:
                 None if observation.valid_mask is None
                 else np.asarray(observation.valid_mask).astype(bool)
             ),
+            confidence=observation.confidence,
+            fallback_used=observation.fallback_used,
         )
 
     def diagnostics(self) -> dict:
@@ -395,6 +416,9 @@ class CatSegWorkerProvider:
             observation = self._latest_observation
         return {
             "backend": self.backend,
+            "confidence_threshold": self.confidence_threshold,
+            "latest_confidence": None if observation is None else observation.confidence,
+            "latest_fallback_used": False if observation is None else observation.fallback_used,
             "max_hz": round(1.0 / self._min_interval_s, 3),
             "max_mask_age_s": self.max_mask_age_s,
             "connected": self._connected,
