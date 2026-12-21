@@ -1,3 +1,6 @@
+lotis:
+  direction_filter: confirmation  # none 原始方向 / confirmation 两帧确认 / kalman 角度滤波
+
 segmentation:
   online:
     max_mask_age_s: 2.0

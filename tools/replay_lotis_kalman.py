@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import mean, median, quantiles
 from time import perf_counter_ns
 
+from memory_nav.replay.instruction_smoothing import DirectionKalman, REFERENCE_Q, wrap
 from memory_nav.segmentation.geometry import angle_to_clock, clock_to_angle_deg
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,31 +21,7 @@ RUN = ANALYSIS / "intent-lotis-9cc1kl1x_b7_shazhufen"
 FRAMES = ROOT / "video_output" / "20261126_154445_frames_b7_shazhufen"
 OUTPUT = ANALYSIS / "kalman_lotis_b7_shazhufen"
 PROCESS_VARIANCES = (2.5, 10, 40, 160)
-REFERENCE_Q = 10
-MEASUREMENT_VARIANCE = INITIAL_VARIANCE = 225
 STABLE_COUNT = 3
-
-
-def wrap(angle):
-    return (angle + 180.0) % 360.0 - 180.0
-
-
-class DirectionKalman:
-    def __init__(self, process_variance):
-        self.q = process_variance
-        self.angle = None
-        self.variance = INITIAL_VARIANCE
-
-    def update(self, angle):
-        if self.angle is None:
-            self.angle = wrap(angle)
-        else:
-            predicted_variance = self.variance + self.q
-            gain = predicted_variance / (predicted_variance + MEASUREMENT_VARIANCE)
-            innovation = wrap(angle - self.angle)
-            self.angle = wrap(self.angle + gain * innovation)
-            self.variance = (1.0 - gain) * predicted_variance
-        return self.angle
 
 
 def write_json(path, data):

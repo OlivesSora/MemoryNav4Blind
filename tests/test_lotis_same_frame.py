@@ -110,6 +110,15 @@ class SameFrameWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(guard.closed)
 
     async def test_deviation_takes_priority_and_obstacle_resumes_after_recovery(self):
+        await self._check_deviation_and_recovery("confirmation")
+
+    async def test_kalman_filters_before_avoidance_and_resets_on_deviation(self):
+        await self._check_deviation_and_recovery("kalman")
+
+    async def test_none_passes_raw_clock_to_avoidance(self):
+        await self._check_deviation_and_recovery("none")
+
+    async def _check_deviation_and_recovery(self, mode):
         class Provider:
             max_mask_age_s = 2
             def start(self): pass
@@ -153,7 +162,7 @@ class SameFrameWaitTests(unittest.IsolatedAsyncioTestCase):
             )
             return result, {"status": "direction", "target_visibility": 0.95,
                             "matched_frame": "end.jpg", "target_frame": "end.jpg",
-                            "visibility_fallback": False, "clock": 12, "instruction": "12点方向直行"}
+                            "visibility_fallback": False, "angle_deg": 0, "clock": 12, "instruction": "12点方向直行"}
 
         args = types.SimpleNamespace(trajectory=Path("unused"), blind_nav_server=Path("unused"),
             memory_nav_config=None, speech_interval=3, poll_interval=0.5, max_frame_age=1.5,
@@ -167,6 +176,7 @@ class SameFrameWaitTests(unittest.IsolatedAsyncioTestCase):
              patch.object(lotis, "camera_frames", frames, create=True), \
              patch.object(lotis, "frame_is_fresh", return_value=True, create=True), \
              patch.object(self.module, "build_guard", return_value=guard), \
+             patch.object(self.module, "load_config", return_value={"lotis": {"direction_filter": mode}}), \
              patch.object(self.module, "wait_for_frame_mask", observation), \
              redirect_stdout(io.StringIO()) as output:
             await self.module.follow_live(args, navigate, None)
@@ -180,6 +190,14 @@ class SameFrameWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[2]["target_frame"], "next.jpg")
         self.assertEqual(records[2]["target_visibility"], 0.01)
         self.assertEqual(records[3]["memory_reason"], "uncertain")
+        self.assertEqual(records[2]["raw_direction_clock"], 1)
+        self.assertEqual(records[2]["clock"], 1 if mode == "none" else 12)
+        if mode == "kalman":
+            self.assertGreater(records[2]["kalman_angle_deg"], 0)
+            self.assertLess(records[2]["kalman_angle_deg"], records[2]["angle_deg"])
+            self.assertEqual(records[8]["kalman_angle_deg"], 0)
+        else:
+            self.assertNotIn("kalman_angle_deg", records[2])
         for frame in (3, 4, 5, 8, 9):
             self.assertEqual(records[frame]["prompts"][0]["text"], "12点方向直行")
         for frame in (6, 7):

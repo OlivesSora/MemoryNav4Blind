@@ -1,4 +1,4 @@
-"""Temporal stabilization for discrete clock-direction instructions."""
+"""Temporal stabilization for navigation directions."""
 
 from __future__ import annotations
 
@@ -61,3 +61,31 @@ class DirectionSmoother:
         """Break a pending streak without changing the last confirmed direction."""
         self._candidate = None
         self._candidate_count = 0
+
+
+REFERENCE_Q = 10
+MEASUREMENT_VARIANCE = INITIAL_VARIANCE = 225
+
+
+def wrap(angle):
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+class DirectionKalman:
+    """Scalar angle filter shared by LoTIS live navigation and offline replay."""
+
+    def __init__(self, process_variance=REFERENCE_Q):
+        self.q = process_variance
+        self.angle = None
+        self.variance = INITIAL_VARIANCE
+
+    def update(self, angle):
+        if self.angle is None:
+            self.angle = wrap(angle)
+        else:
+            predicted_variance = self.variance + self.q
+            gain = predicted_variance / (predicted_variance + MEASUREMENT_VARIANCE)
+            innovation = wrap(angle - self.angle)
+            self.angle = wrap(self.angle + gain * innovation)
+            self.variance = (1.0 - gain) * predicted_variance
+        return self.angle

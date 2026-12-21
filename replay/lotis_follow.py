@@ -21,7 +21,8 @@ from memory_nav.replay.lotis_route_reliability import (
     DEVIATION_PROMPT, DEVIATION_PROMPT_KEY, NO_ROUTE_PROMPT, STALE_FRAME_PROMPT,
     LoTISRouteMonitor, trusted_forward_target,
 )
-from memory_nav.replay.instruction_smoothing import DirectionSmoother
+from memory_nav.replay.instruction_smoothing import DirectionKalman, DirectionSmoother
+from memory_nav.segmentation.geometry import angle_to_clock
 
 LOGGER = logging.getLogger(__name__)
 
@@ -88,6 +89,10 @@ async def follow_live(args, navigate, visualize):
         raise ValueError("参考路线至少需要两张图像")
     goal_detector = GoalDetector(reference[-1].name)
     route_monitor = LoTISRouteMonitor()
+    config = load_config(args.memory_nav_config)
+    mode = config.get("lotis", {}).get("direction_filter", "confirmation")
+    kalman = DirectionKalman() if mode == "kalman" else None
+    LOGGER.info("LoTIS 方向平滑模式 %s", mode)
     direction_smoother = DirectionSmoother(confirmations=2)
     keyframes = None
     seg_options = ["--route-id", "lotis", "--seg-online"]
@@ -96,7 +101,7 @@ async def follow_live(args, navigate, visualize):
         seg_options += ["--seg-socket", str(Path(run_dir) / "catseg.sock"),
                         "--seg-vis-dir", str(Path(run_dir) / "seg_online")]
     seg_args = parse_seg_args(seg_options)
-    guard = build_guard(seg_args, load_config(args.memory_nav_config))
+    guard = build_guard(seg_args, config)
     guard.provider.start()
     LOGGER.info("CAT-Seg 启动状态 %s", guard.provider.diagnostics())
     frame_stats = {"frames": 0, "stale_frames": 0, "last_frame": None, "last_frame_at": None,
@@ -174,7 +179,14 @@ async def follow_live(args, navigate, visualize):
             elif instruction["status"] == "direction":
                 raw_direction_clock = instruction["clock"]
                 instruction["raw_direction_clock"] = raw_direction_clock
-                smoothed_clock = direction_smoother.preview(raw_direction_clock)
+                if mode == "none":
+                    smoothed_clock = raw_direction_clock
+                elif kalman is None:
+                    smoothed_clock = direction_smoother.preview(raw_direction_clock)
+                else:
+                    angle = kalman.update(instruction["angle_deg"])
+                    instruction["kalman_angle_deg"] = round(angle, 2)
+                    smoothed_clock = angle_to_clock(angle)
                 instruction["clock"] = smoothed_clock
                 instruction["instruction"] = f"{smoothed_clock}点方向直行"
                 wait_started = time.monotonic()
@@ -200,7 +212,8 @@ async def follow_live(args, navigate, visualize):
                         frame_stats["stale_frames"] += 1
                     instruction.update(status="mask_unavailable", clock=None, instruction=STALE_FRAME_PROMPT)
                 else:
-                    direction_smoother.update(raw_direction_clock)
+                    if mode == "confirmation":
+                        direction_smoother.update(raw_direction_clock)
                     instruction.update(
                         clock=decision.command_clock,
                         instruction=decision.command_text,
@@ -212,6 +225,9 @@ async def follow_live(args, navigate, visualize):
             else:
                 direction_smoother.reset_candidate()
                 instruction["instruction"] = NO_ROUTE_PROMPT
+            if kalman is not None and instruction["status"] != "direction":
+                # Discard estimates across stale masks, deviations and lost matches.
+                kalman = DirectionKalman()
             frame_stats["last_status"] = instruction["status"]
             if not prompts:
                 prompts.append(Prompt(f"lotis:{instruction['status']}:{instruction.get('clock')}",

@@ -78,6 +78,11 @@ def _validate(config: Mapping[str, Any]) -> None:
     ratio = config["quality"]["maximum_rejection_ratio"]
     if not isinstance(ratio, (int, float)) or not 0 <= ratio < 1:
         raise ConfigError("quality.maximum_rejection_ratio must be in [0, 1)")
+    lotis = config.get("lotis", {})
+    if not isinstance(lotis, Mapping) or lotis.get("direction_filter", "confirmation") not in (
+        "none", "confirmation", "kalman"
+    ):
+        raise ConfigError("lotis.direction_filter must be none, confirmation or kalman")
     _validate_segmentation(config)
 
 
