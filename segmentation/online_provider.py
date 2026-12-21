@@ -29,7 +29,10 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_WORKER_PYTHON = os.path.expanduser("~/anaconda3/envs/catseg/bin/python")
 DEFAULT_CATSEG_DIR = "/home/wheeltec/projects/blind-nav-server/CAT-Seg"
-DEFAULT_WALKABLE_NAMES = ("pavement", "road", "stairs")
+DEFAULT_WALKABLE_NAMES = (
+    "pavement", "road", "stairs", "floor-marble", "floor-stone",
+    "floor-tile", "floor-wood", "floor-other", "carpet", "rug", "mat",
+)
 DEFAULT_TRT_PYTHON_PATH = "/usr/lib/python3.10/dist-packages"
 
 

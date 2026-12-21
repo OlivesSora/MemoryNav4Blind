@@ -1,3 +1,4 @@
 segmentation:
   online:
     max_mask_age_s: 2.0
+    radius_ratio: 0.20

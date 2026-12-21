@@ -84,7 +84,7 @@ segmentation:
     max_hz: 4.0
     # Reject masks more than 800 ms after the frame reached the host.
     max_mask_age_s: 0.8
-    walkable_names: pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood
+    walkable_names: pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood,floor-other,carpet,rug,mat
     vis_dir: memory_nav/analysis/test_1125/seg_online
     vis_interval_s: 0.25
     # Optional online-only judgment radius override; null keeps radius_ratio.

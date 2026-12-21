@@ -30,7 +30,10 @@ import numpy as np
 DEFAULT_CATSEG_DIR = os.getenv(
     "CATSEG_DIR", "/home/wheeltec/projects/blind-nav-server/CAT-Seg"
 )
-DEFAULT_WALKABLE_NAMES = "pavement,road,stairs"
+DEFAULT_WALKABLE_NAMES = (
+    "pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood,"
+    "floor-other,carpet,rug,mat"
+)
 DEFAULT_TRT_EXPORT_DIR = Path(DEFAULT_CATSEG_DIR) / "export" / "catseg_stages"
 DEFAULT_TRT_CLIP_ENGINE = DEFAULT_TRT_EXPORT_DIR / "catseg_clip_stage_fp16.engine"
 DEFAULT_TRT_AGGREGATOR_ENGINE = (

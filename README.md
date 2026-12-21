@@ -597,10 +597,10 @@ bash memory_nav/scripts/precompute_walkable_masks.sh \
   --frames /path/to/frames --masks /path/to/walkable_masks \
   --catseg-dir /home/wheeltec/projects/blind-nav-server/CAT-Seg \
   --config configs/vitb_384.yaml --weights model_base.pth \
-  --device cuda --walkable-names pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood [--overwrite]
+  --device cuda --walkable-names pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood,floor-other,carpet,rug,mat [--overwrite]
 ```
 
-产物：`<stem>_walkable.png`（255=可通行）与 `manifest.json`（模型、权重、可通行类别、耗时）。可通行类别默认 `pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood`（来自 `CAT-Seg/datasets/coco.json`；室内硬地面用 `floor-*`，室外用 `pavement/road`）。
+产物：`<stem>_walkable.png`（255=可通行）与 `manifest.json`（模型、权重、可通行类别、耗时）。可通行类别默认 `pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood,floor-other,carpet,rug,mat`（来自 `CAT-Seg/datasets/coco.json`；室内地面包含不同材质、地毯及地垫，室外用 `pavement/road`）。
 
 ### 16.5 离线校验
 
@@ -661,7 +661,7 @@ python3 -m memory_nav.replay.replay_nav_seg \
   | `--seg-input-scale F` | `0.5` | 推理前下采样（省显存/提速） |
   | `--seg-min-size-test N` | `384` | 覆盖 `INPUT.MIN_SIZE_TEST` |
   | `--seg-max-hz N` | `1.0` | worker 最大推理频率 |
-  | `--seg-walkable-names` | `pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood` | 可通行类别 |
+  | `--seg-walkable-names` | `pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood,floor-other,carpet,rug,mat` | 可通行类别 |
   | `--seg-socket PATH` | 自动 | worker socket 路径 |
   | `--seg-vis-dir DIR` | 配置 | 标注帧输出目录 |
   | `--seg-vis-interval S` | `1.0` | 标注帧保存间隔 |
@@ -715,7 +715,7 @@ python3 -m memory_nav.replay.replay_nav_seg \
 | `input_scale` | `0.5` | 推理前下采样 |
 | `min_size_test` | `384` | `INPUT.MIN_SIZE_TEST` 覆盖 |
 | `max_hz` | `1.0` | 最大推理频率 |
-| `walkable_names` | `pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood` | 可通行类别 |
+| `walkable_names` | `pavement,road,stairs,floor-marble,floor-stone,floor-tile,floor-wood,floor-other,carpet,rug,mat` | 可通行类别 |
 | `vis_dir` | `memory_nav/analysis/test_0917/seg_online` | 标注帧目录 |
 | `vis_interval_s` | `1.0` | 标注帧间隔 |
 | `radius_ratio` | `null` | **在线专用**半径覆盖（`null`=沿用基础值） |

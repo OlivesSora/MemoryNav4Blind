@@ -27,7 +27,10 @@ import torch
 DEFAULT_CATSEG_DIR = os.getenv(
     "CATSEG_DIR", "/home/wheeltec/projects/blind-nav-server/CAT-Seg"
 )
-DEFAULT_WALKABLE_NAMES = ("pavement", "road", "stairs")
+DEFAULT_WALKABLE_NAMES = (
+    "pavement", "road", "stairs", "floor-marble", "floor-stone",
+    "floor-tile", "floor-wood", "floor-other", "carpet", "rug", "mat",
+)
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 
 
